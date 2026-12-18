@@ -1319,7 +1319,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
         size: 20,
         semanticLabel: current && _liked ? '取消点赞' : '点赞',
       ),
-      label: menuItem ? '点赞' : count?.toString() ?? '点赞',
+      label: '点赞',
     );
     return menuItem || retry == null
         ? control
@@ -1578,7 +1578,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
             : Icons.favorite_border_rounded,
         size: 20,
       ),
-      label: menuItem ? '收藏' : count?.toString() ?? '收藏',
+      label: '收藏',
     );
     return menuItem || retry == null
         ? control
@@ -2490,17 +2490,16 @@ class _PlayerPanelState extends State<PlayerPanel> {
             'lib/pages/player_panel.dart::_PlayerPanelState.build.closure#1.actionControl',
           );
           return switch (action) {
-            PlayerShortcut.mode =>
-              menuItem
-                  ? PlaybackModeButton(runtime: _runtime, menuItem: true)
-                  : SizedBox.square(
-                      dimension: 64,
-                      child: PlaybackModeButton(runtime: _runtime),
-                    ),
+            PlayerShortcut.mode => PlaybackModeButton(
+              runtime: _runtime,
+              menuItem: menuItem,
+              showLabel: true,
+            ),
             PlayerShortcut.speed => PlaybackSpeedControl(
               key: ValueKey((_runtime, track?.id)),
               runtime: _runtime,
               menuItem: menuItem,
+              showValue: false,
               albumId: track?.albumId.isNotEmpty == true
                   ? track!.albumId
                   : null,
@@ -2508,11 +2507,13 @@ class _PlayerPanelState extends State<PlayerPanel> {
             PlayerShortcut.volume => PlaybackVolumeControl(
               runtime: _runtime,
               menuItem: menuItem,
+              showValue: false,
               vertical: true,
             ),
             PlayerShortcut.skip => PlaybackSkipButton(
               runtime: _runtime,
               menuItem: menuItem,
+              showLabel: true,
               onPressed: _skipSegments,
             ),
             PlayerShortcut.sleep => MenuAnchor(
@@ -2555,11 +2556,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
                   menuValue: menuItem
                       ? (sleep == null ? '未开启' : sleepLabel)
                       : null,
-                  label: menuItem
-                      ? '定时'
-                      : sleep == null
-                      ? '定时'
-                      : sleepLabel,
+                  label: '定时',
                   tooltip: sleepLabel,
                   icon: AppIcon(
                     sleep == null ? Icons.timer_outlined : Icons.timer,

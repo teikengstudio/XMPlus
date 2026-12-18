@@ -15,6 +15,7 @@ class PlaybackSpeedControl extends StatefulWidget {
     this.albumId,
     this.size = 64,
     this.menuItem = false,
+    this.showValue = true,
     super.key,
   });
 
@@ -22,6 +23,7 @@ class PlaybackSpeedControl extends StatefulWidget {
   final String? albumId;
   final double size;
   final bool menuItem;
+  final bool showValue;
 
   @override
   State<PlaybackSpeedControl> createState() {
@@ -285,9 +287,9 @@ class _PlaybackSpeedControlState extends State<PlaybackSpeedControl> {
           menuValue: widget.menuItem
               ? (_saving ? '保存中' : _label(current))
               : null,
-          tooltip: '调整播放倍速',
+          tooltip: '调整播放倍速 · ${_label(current)}',
           icon: const AppIcon(Icons.speed_rounded),
-          label: widget.menuItem ? '倍速' : _label(current),
+          label: widget.menuItem || !widget.showValue ? '倍速' : _label(current),
           onPressed: () {
             AppLog.instance.trace(
               "lib/pages/playback_speed_control.dart::_PlaybackSpeedControlState.build.closure#4.closure#1",

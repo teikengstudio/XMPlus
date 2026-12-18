@@ -14,6 +14,7 @@ class PlaybackVolumeControl extends StatefulWidget {
     this.vertical = false,
     this.size = 64,
     this.menuItem = false,
+    this.showValue = true,
     super.key,
   });
 
@@ -21,6 +22,7 @@ class PlaybackVolumeControl extends StatefulWidget {
   final bool vertical;
   final double size;
   final bool menuItem;
+  final bool showValue;
 
   @override
   State<PlaybackVolumeControl> createState() {
@@ -319,10 +321,12 @@ class _PlaybackVolumeControlState extends State<PlaybackVolumeControl> {
                           ? '已静音'
                           : _label(current))
                     : null,
-                tooltip: '调整主音量或静音（所有专辑）',
+                tooltip: '调整主音量或静音（所有专辑） · ${muted ? '已静音' : _label(current)}',
                 onPressed: onPressed,
                 icon: icon,
-                label: widget.menuItem ? '音量' : _label(current),
+                label: widget.menuItem || !widget.showValue
+                    ? '音量'
+                    : _label(current),
               );
             }
             return Tooltip(

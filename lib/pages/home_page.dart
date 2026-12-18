@@ -476,10 +476,10 @@ class _HomePageState extends State<HomePage> {
         ),
         _HomeContinueListening(runtime: widget.runtime),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
           child: AppTabStrip(
             children: [
-              for (final (index, label) in const ['推荐', '分类', '排行'].indexed)
+              for (final (index, label) in const ['精选', '分类', '排行'].indexed)
                 AppTabButton(
                   label: label,
                   selected: _section == index,
@@ -553,13 +553,13 @@ class _HomePageState extends State<HomePage> {
               child: SingleChildScrollView(
                 primary: false,
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(horizontal, 12, horizontal, 0),
+                  padding: EdgeInsets.fromLTRB(horizontal, 8, horizontal, 0),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       if (_channels.isNotEmpty)
                         Padding(
-                          padding: const EdgeInsets.only(top: 16, bottom: 4),
+                          padding: const EdgeInsets.only(bottom: 8),
                           child: ScrollConfiguration(
                             behavior: ScrollConfiguration.of(context)
                                 .copyWith(scrollbars: false),
@@ -571,18 +571,22 @@ class _HomePageState extends State<HomePage> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   for (final channel in _channels)
-                                    AppTabButton(
-                                      key: ValueKey(channel.pageId),
-                                      label: channel.title,
-                                      selected: channel.pageId == _pageId,
-                                      onPressed: () {
-                                        AppLog.instance.trace(
-                                          "lib/pages/home_page.dart::_HomePageState._recommendations.closure#1.closure#1",
-                                        );
-                                        if (channel.pageId != _pageId) {
-                                          _loadHome(channel.pageId);
-                                        }
-                                      },
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: ChoiceChip(
+                                        key: ValueKey(channel.pageId),
+                                        label: Text(channel.title),
+                                        selected: channel.pageId == _pageId,
+                                        showCheckmark: false,
+                                        onSelected: (_) {
+                                          AppLog.instance.trace(
+                                            "lib/pages/home_page.dart::_HomePageState._recommendations.closure#1.closure#1",
+                                          );
+                                          if (channel.pageId != _pageId) {
+                                            _loadHome(channel.pageId);
+                                          }
+                                        },
+                                      ),
                                     ),
                                 ],
                               ),

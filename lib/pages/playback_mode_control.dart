@@ -35,10 +35,12 @@ class PlaybackModeButton extends StatefulWidget {
   const PlaybackModeButton({
     required this.runtime,
     this.menuItem = false,
+    this.showLabel = false,
     super.key,
   });
   final AppRuntime runtime;
   final bool menuItem;
+  final bool showLabel;
 
   @override
   State<PlaybackModeButton> createState() {
@@ -150,12 +152,21 @@ class _PlaybackModeButtonState extends State<PlaybackModeButton> {
               playbackModeIcon(mode),
               color: mode == 'off' ? null : colors.primary,
             );
-            if (widget.menuItem) {
+            if (widget.menuItem || widget.showLabel) {
               return PlaybackActionButton(
                 key: const ValueKey('playbackModeMenu'),
-                menuItem: true,
-                menuValue: _saving ? '保存中' : playbackModeLabel(mode),
-                label: '播放模式',
+                menuItem: widget.menuItem,
+                menuValue: widget.menuItem
+                    ? (_saving ? '保存中' : playbackModeLabel(mode))
+                    : null,
+                label: widget.menuItem
+                    ? '播放模式'
+                    : switch (mode) {
+                        'single' => '单集',
+                        'all' => '循环',
+                        'shuffle' => '随机',
+                        _ => '顺序',
+                      },
                 tooltip: playbackModeLabel(mode),
                 icon: icon,
                 onPressed: onPressed,
