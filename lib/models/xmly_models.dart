@@ -75,6 +75,17 @@ bool? _flag(Object? value) {
   return value is bool ? value : null;
 }
 
+String _anchorNickname(Map<String, dynamic> value) {
+  AppLog.instance.trace('lib/models/xmly_models.dart::_anchorNickname');
+  final nickname = _text(value['nickname']).trim();
+  if (nickname.isNotEmpty) return nickname;
+  final user = xmlyMap(value['userInfo']);
+  final uid = xmlyPositive(value['uid']);
+  return uid != null && uid == xmlyPositive(user['uid'])
+      ? _text(user['nickname']).trim()
+      : '';
+}
+
 Map<String, dynamic> _publicRaw(Map<String, dynamic> raw) {
   AppLog.instance.trace("lib/models/xmly_models.dart::_publicRaw");
 
@@ -138,13 +149,8 @@ Map<String, dynamic> _publicRaw(Map<String, dynamic> raw) {
       result['avatarPath'] = avatar.toString();
     }
   }
-  final nickname = raw['userInfo'] is Map
-      ? (raw['userInfo'] as Map)['nickname']
-      : null;
-  if (nickname is String)
-    result['userInfo'] = Map<String, dynamic>.unmodifiable({
-      'nickname': nickname,
-    });
+  final nickname = _anchorNickname(raw);
+  if (nickname.isNotEmpty) result['nickname'] = nickname;
   return result;
 }
 
@@ -339,9 +345,7 @@ class Album {
     return Album(
       id: _text(value['albumId'] ?? value['id']),
       title: _text(value['title']),
-      artist: _text(
-        value['nickname'] ?? xmlyMap(value['userInfo'])['nickname'],
-      ),
+      artist: _anchorNickname(value),
       intro: _text(value['intro']),
       coverUrl: _cover(value),
       total: _count(value['tracks'] ?? value['totalCount'] ?? value['total']),
@@ -355,7 +359,7 @@ class Album {
     return Album(
       id: _text(value['id']),
       title: _text(value['title']),
-      artist: _text(value['artist']),
+      artist: _anchorNickname(xmlyMap(value['raw'])),
       intro: _text(value['intro']),
       coverUrl: _cover(value),
       total: _count(value['total']),
@@ -432,16 +436,14 @@ class Track {
     final playtimes = value['playtimes'] ?? value['count_play'];
     final createdAt = value['createdAt'] ?? value['created_at'];
     final authorized = _flag(value['isAuthorized'] ?? value['is_authorized']);
+    final nickname = _anchorNickname(value);
+    final artist = nickname.isEmpty ? album?.artist ?? '' : nickname;
     // A validated catalogue position defines playback order. Preserve provider
     // ordinal fields in raw, where they cannot override that page position.
     return Track(
       id: _text(value['trackId'] ?? value['id']),
       title: _text(value['title']),
-      artist: _text(
-        value['nickname'] ??
-            xmlyMap(value['userInfo'])['nickname'] ??
-            album?.artist,
-      ),
+      artist: artist,
       album: _text(value['album_title'] ?? value['albumTitle'] ?? album?.title),
       albumId: _text(value['album_id'] ?? value['albumId'] ?? album?.id),
       duration: duration is num ? duration.toDouble() : 0,
@@ -456,6 +458,7 @@ class Track {
       intro: _text(value['intro']),
       raw: {
         ...value,
+        'nickname': artist,
         if (value['isAuthorized'] == null && authorized != null)
           'isAuthorized': authorized,
         if (value['play'] == null && playtimes is int && playtimes >= 0)
@@ -473,7 +476,7 @@ class Track {
     return Track(
       id: _text(value['id']),
       title: _text(value['title']),
-      artist: _text(value['artist']),
+      artist: _anchorNickname(xmlyMap(value['raw'])),
       album: _text(value['album']),
       albumId: _text(value['album_id']),
       duration: value['duration'] is num

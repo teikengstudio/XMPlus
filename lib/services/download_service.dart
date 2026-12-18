@@ -3662,7 +3662,7 @@ class DownloadService {
     return Track(
       id: fresh.id,
       title: fresh.title.isEmpty ? selected.title : fresh.title,
-      artist: fresh.artist.isEmpty ? selected.artist : fresh.artist,
+      artist: fresh.artist,
       album: fresh.album.isEmpty ? selected.album : fresh.album,
       albumId: fresh.albumId.isEmpty ? selected.albumId : fresh.albumId,
       duration: fresh.duration,
