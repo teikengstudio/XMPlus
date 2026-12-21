@@ -22,6 +22,8 @@
 
 从[莘应用资源站](https://xinappstore.qiumingsanyu.top/app/1661)下载(大陆推荐)
 
+iOS 用户可使用 [XMGO](https://github.com/juzinailao/XMGO)：沿用 XMPlus 音频业务的 iOS 第三方喜马拉雅客户端。
+
 ## 编译
 
 ```sh
