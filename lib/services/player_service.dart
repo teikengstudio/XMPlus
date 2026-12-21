@@ -1743,6 +1743,18 @@ class PlayerService {
     });
   }
 
+  void _applyPlaybackPolicy(PlaybackSettings settings) {
+    AppLog.instance.trace(
+      "lib/services/player_service.dart::PlayerService._applyPlaybackPolicy",
+    );
+    if (_appliedLoopMode != settings.loopMode) {
+      ++_advanceIntent;
+      _shuffle.reset();
+      _appliedLoopMode = settings.loopMode;
+    }
+    policy.updateSettings(settings);
+  }
+
   Future<void> setPlaybackMode(String mode) async {
     AppLog.instance.trace(
       "lib/services/player_service.dart::PlayerService.setPlaybackMode",
@@ -1774,7 +1786,18 @@ class PlayerService {
       local?.remove('loopMode');
       local?.remove('autoNext');
     });
-    await applySettings(updateSource: false);
+    await _run(() {
+      AppLog.instance.trace(
+        "lib/services/player_service.dart::PlayerService.setPlaybackMode.closure#2",
+      );
+      return _enqueueCommand(() async {
+        AppLog.instance.trace(
+          "lib/services/player_service.dart::PlayerService.setPlaybackMode.closure#2.closure#1",
+        );
+        _applyPlaybackPolicy(effectiveSettings);
+        _notify();
+      });
+    });
   }
 
   Future<void> setSkipSegments({
@@ -3858,11 +3881,7 @@ class PlayerService {
           }
           if (_closed || request != _request) throw const DownloadStopped();
         }
-        if (_appliedLoopMode != settings.loopMode) {
-          ++_advanceIntent;
-          _shuffle.reset();
-          _appliedLoopMode = settings.loopMode;
-        }
+        _applyPlaybackPolicy(settings);
         if (AppLog.instance.level == AppLogLevel.debug) {
           _command('applySettings', {
             'updateSource': updateSource,
@@ -3874,7 +3893,6 @@ class PlayerService {
             'quality': (_settings['download'] as Map?)?['quality'],
           });
         }
-        policy.updateSettings(settings);
         await ledger.sampleCurrentState();
         if (_source != null && !_atEnd) {
           final intro = policy.introSeekPosition(position);

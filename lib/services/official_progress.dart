@@ -20,6 +20,14 @@ class _Session {
   (double, int)? recorded;
 }
 
+class _SyncState {
+  Duration lastSent = const Duration(seconds: -30);
+  Duration retryAt = Duration.zero;
+  int failures = 0;
+  int lastSyncedAt = 0;
+  String error = '';
+}
+
 /// Coalesces only actual playback observations, one newest record per album.
 /// readPending/savePending must address the specified account's persistent map.
 /// Automatic sync is disabled until the caller supplies an enabled consent flag.
@@ -70,10 +78,15 @@ class OfficialProgress {
   final Map<String, _Session> _sessions = {};
   final Map<String, (double, int)> _observed = {};
   Future<void>? _running;
-  Duration _lastSent = const Duration(seconds: -30);
-  int _lastSyncedAt = 0;
-  String _error = '';
+  final Map<String, _SyncState> _syncStates = {};
   bool _closing = false;
+
+  _SyncState _syncState(String identity) {
+    AppLog.instance.trace(
+      "lib/services/official_progress.dart::OfficialProgress._syncState",
+    );
+    return _syncStates.putIfAbsent(identity, _SyncState.new);
+  }
 
   bool _recordFailure(Object error, StackTrace stack) {
     AppLog.instance.trace(
@@ -93,7 +106,6 @@ class OfficialProgress {
           'client_closed',
         }.contains(error.code))
       return false;
-    AppLog.instance.requestUploadPrompt();
     if (!AppLog.instance.errorWasRecorded(error)) {
       AppLog.instance.write(
         AppLogLevel.error,
@@ -176,7 +188,7 @@ class OfficialProgress {
 
       final pending = _copy(_readPending(session.identity));
       if (!pending.containsKey(key) && pending.length >= 256) {
-        _error = '待同步进度已达上限，请连接网络后重试';
+        _syncState(session.identity).error = '待同步进度已达上限，请连接网络后重试';
         return;
       }
       final previous = pending[key];
@@ -228,7 +240,9 @@ class OfficialProgress {
       _sessions.remove(device);
       _observed.remove(device);
     }
-    if (terminal || _monotonic() - _lastSent >= const Duration(seconds: 30))
+    if (terminal ||
+        _monotonic() - _syncState(session.identity).lastSent >=
+            const Duration(seconds: 30))
       schedule();
   }
 
@@ -238,6 +252,10 @@ class OfficialProgress {
     );
 
     if (_closing || !_enabled() || _running != null) return;
+    final client = _client();
+    if (client == null) return;
+    final state = _syncState(client.identity);
+    if (_monotonic() < state.retryAt) return;
     _running = AppLog.instance
         .runWithErrorScope(() {
           AppLog.instance.trace(
@@ -249,7 +267,7 @@ class OfficialProgress {
             );
 
             _recordFailure(error, stack);
-            _error = '进度保存或同步失败，已保留待同步云进度';
+            state.error = '进度保存或同步失败，已保留待同步云进度';
           });
         })
         .whenComplete(() {
@@ -260,7 +278,8 @@ class OfficialProgress {
           _running = null;
           final client = _client();
           if (_closing || !_enabled() || client == null) return;
-          if (_error.isNotEmpty) return;
+          final state = _syncState(client.identity);
+          if (state.error.isNotEmpty || _monotonic() < state.retryAt) return;
           final eligible = _readPending(client.identity).values
               .whereType<Map>()
               .any((entry) {
@@ -270,7 +289,7 @@ class OfficialProgress {
                 return entry['identity'] == client.identity &&
                     entry['attempted'] != true &&
                     (entry['terminal'] == true ||
-                        _monotonic() - _lastSent >=
+                        _monotonic() - state.lastSent >=
                             const Duration(seconds: 30));
               });
           if (eligible) schedule();
@@ -284,17 +303,18 @@ class OfficialProgress {
 
     final client = _client();
     final pending = client == null ? 0 : _readPending(client.identity).length;
+    final state = client == null ? null : _syncState(client.identity);
     return {
       'status': _running != null
           ? 'syncing'
-          : _error.isNotEmpty
+          : state?.error.isNotEmpty == true
           ? 'failed'
           : pending > 0
           ? 'pending'
           : 'synced',
       'pending': pending,
-      'error': _error,
-      'last_synced_at': _lastSyncedAt,
+      'error': state?.error ?? '',
+      'last_synced_at': state?.lastSyncedAt ?? 0,
       'enabled': _enabled(),
     };
   }
@@ -336,8 +356,10 @@ class OfficialProgress {
         }
 
         final identity = client.identity;
+        final state = _syncState(identity);
+        if (!retry && _monotonic() < state.retryAt) return;
         final history = XmlyHistory(client, clock: _clock);
-        _lastSent = _monotonic();
+        state.lastSent = _monotonic();
         final pending = _copy(_readPending(identity));
         var failed = false, unconfirmed = false;
         Object? recordedFailure;
@@ -346,7 +368,7 @@ class OfficialProgress {
           final raw = pending[key];
           if (raw is! Map<String, dynamic> || raw['identity'] != identity) {
             failed = true;
-            _error = '待同步云进度格式无效，已保留记录';
+            state.error = '待同步云进度格式无效，已保留记录';
             continue;
           }
           if (!retry && raw['attempted'] == true) continue;
@@ -378,7 +400,7 @@ class OfficialProgress {
                 : '${track.raw['album_id'] ?? ''}';
             if (album.isEmpty) {
               failed = true;
-              _error = '部分声音缺少专辑信息，已保留待同步记录；其他进度继续同步';
+              state.error = '部分声音缺少专辑信息，已保留待同步记录；其他进度继续同步';
               continue;
             }
             final official = await history.progress(albumId: album);
@@ -386,31 +408,54 @@ class OfficialProgress {
             if (official != null &&
                 (official['updated_at'] as num) * 1000 > ended) {
               await _removeIfUnchanged(identity, key, entry);
+              state.failures = 0;
+              state.retryAt = Duration.zero;
               continue;
             }
             await history.sync(track, position, started, ended);
             // Revoking consent blocks new writes, not cleanup of an existing ACK.
             if (!sameClient()) break;
             await _removeIfUnchanged(identity, key, entry);
-            _lastSyncedAt = ended;
+            state.lastSyncedAt = ended;
+            state.failures = 0;
+            state.retryAt = Duration.zero;
           } on Exception catch (error, stack) {
             if (_recordFailure(error, stack)) recordedFailure = error;
             // Preserve the original absolute wall-clock bounds and pending record.
             failed = true;
             unconfirmed |=
                 error is XmlyException && error.code == 'history_unconfirmed';
-            _error = '收听进度同步失败，已保留待同步云进度';
+            state.error = '收听进度同步失败，已保留待同步云进度';
+            if (error is XmlyException &&
+                const {
+                  'network',
+                  'uncertain',
+                  'rate_limited',
+                  'history_unconfirmed',
+                }.contains(error.code)) {
+              // Back off the account, not the snapshot replaced by playback.
+              // A fresh observation may send later; an attempted POST stays blocked.
+              if (state.failures < 6) state.failures++;
+              var delay = Duration(
+                minutes: (1 << (state.failures - 1)).clamp(1, 30),
+              );
+              if (error.retryAfter != null && error.retryAfter! > delay) {
+                delay = error.retryAfter!;
+              }
+              state.retryAt = _monotonic() + delay;
+              break;
+            }
           } on TypeError catch (error, stack) {
             if (_recordFailure(error, stack)) recordedFailure = error;
             failed = true;
-            _error = '待同步云进度格式无效，已保留记录';
+            state.error = '待同步云进度格式无效，已保留记录';
           } on ArgumentError catch (error, stack) {
             if (_recordFailure(error, stack)) recordedFailure = error;
             failed = true;
-            _error = '待同步声音或进度信息无效，已保留记录；其他进度继续同步';
+            state.error = '待同步声音或进度信息无效，已保留记录；其他进度继续同步';
           }
         }
-        if (sameClient() && _readPending(identity).isEmpty) _error = '';
+        if (sameClient() && _readPending(identity).isEmpty) state.error = '';
         if (!active()) {
           if (retry) {
             throw const XmlyException(

@@ -101,7 +101,18 @@ class HttpLogAttempt {
     if (_failed || _cancelled) return Future<void>.value();
     _failed = true;
     if (status != null) succeeded();
-    final data = _responseData(captureBinary: true);
+    final data = {
+      ..._responseData(captureBinary: true),
+      'exceptionType': '${error.runtimeType}',
+      'error': '$error',
+      if (error is DioException) ...{
+        'dioType': error.type.name,
+        if (error.error != null) ...{
+          'causeType': '${error.error.runtimeType}',
+          'cause': '${error.error}',
+        },
+      },
+    };
     final exchange = reportFailure && !AppLog.instance.isLocalOnly
         ? _rawExchange(data)
         : null;

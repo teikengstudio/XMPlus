@@ -60,7 +60,7 @@ class _PlaybackModeButtonState extends State<PlaybackModeButton> {
       "lib/pages/playback_mode_control.dart::_PlaybackModeButtonState._select",
     );
 
-    if (_saving) return;
+    if (!mounted || _saving) return;
     setState(() {
       AppLog.instance.trace(
         "lib/pages/playback_mode_control.dart::_PlaybackModeButtonState._select.closure#1",

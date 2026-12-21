@@ -131,7 +131,11 @@ class WebViewLog {
         if (details is! Map) {
           throw const FormatException('WebView CDP request unavailable');
         }
-        request = _ObservedRequest('$_id-${++_sequence}', details);
+        request = _ObservedRequest(
+          '$_id-${++_sequence}',
+          details,
+          isSubresource: data['type'] is String && data['type'] != 'Document',
+        );
         _requests[cdpId] = request;
         if (_debug) {
           AppLog.instance.write(
@@ -204,15 +208,27 @@ class WebViewLog {
     if (status is num && status >= 400) _failure(cdpId, request, response);
   }
 
+  bool _isExpectedChallenge(Object? status, {required bool isSubresource}) {
+    AppLog.instance.trace(
+      "lib/services/webview_log.dart::WebViewLog._isExpectedChallenge",
+    );
+
+    return page == 'geetest' && status == 418 && isSubresource;
+  }
+
   void _failure(String cdpId, _ObservedRequest? request, Map event) {
     AppLog.instance.trace("lib/services/webview_log.dart::WebViewLog._failure");
 
     if (request?.failed == true) return;
     if (request != null) request.failed = true;
+    final expected = _isExpectedChallenge(
+      request?.response?['status'] ?? event['status'],
+      isSubresource: request?.isSubresource == true,
+    );
     AppLog.instance.write(
-      AppLogLevel.error,
+      expected ? AppLogLevel.warning : AppLogLevel.error,
       'webview',
-      'Request failed',
+      expected ? 'Verification challenge response' : 'Request failed',
       requestId: request?.id,
       data: {
         'page': page,
@@ -223,10 +239,11 @@ class WebViewLog {
         // CDP exposes error data, not the original native exception/stack.
         'stackSource': 'Dart observation callback',
       },
-      error: event,
-      stackTrace: StackTrace.current,
-      networkError: true,
-      promptUser: true,
+      error: expected ? null : event,
+      stackTrace: expected ? null : StackTrace.current,
+      networkError: !expected,
+      promptUser: !expected,
+      localOnly: expected,
     );
   }
 
@@ -308,10 +325,14 @@ class WebViewLog {
     );
 
     if (_disposed || (Platform.isWindows && _observing)) return;
+    final expected = _isExpectedChallenge(
+      response.statusCode,
+      isSubresource: request.isForMainFrame == false,
+    );
     AppLog.instance.write(
-      AppLogLevel.error,
+      expected ? AppLogLevel.warning : AppLogLevel.error,
       'webview',
-      'Resource HTTP error',
+      expected ? 'Verification challenge response' : 'Resource HTTP error',
       data: {
         ..._requestData(request),
         'status': response.statusCode,
@@ -321,10 +342,11 @@ class WebViewLog {
         'visibleByteCount': response.data?.length,
         'stackSource': 'Dart observation callback',
       },
-      error: response,
-      stackTrace: StackTrace.current,
-      networkError: true,
-      promptUser: true,
+      error: expected ? null : response,
+      stackTrace: expected ? null : StackTrace.current,
+      networkError: !expected,
+      promptUser: !expected,
+      localOnly: expected,
     );
   }
 
@@ -374,7 +396,7 @@ class WebViewLog {
 }
 
 class _ObservedRequest {
-  _ObservedRequest(this.id, this.details) {
+  _ObservedRequest(this.id, this.details, {required this.isSubresource}) {
     AppLog.instance.trace(
       "lib/services/webview_log.dart::_ObservedRequest.new",
     );
@@ -382,6 +404,7 @@ class _ObservedRequest {
 
   final String id;
   final Map details;
+  final bool isSubresource;
   Map? response;
   bool failed = false;
 }

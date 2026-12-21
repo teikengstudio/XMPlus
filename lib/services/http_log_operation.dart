@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:dio/dio.dart';
+
 import '../models/xmly_models.dart';
 import 'app_log.dart';
 import 'network_retry.dart';
@@ -97,6 +99,10 @@ class HttpLogOperation {
         'attempt': attempt,
         'kind': kind,
         'exceptionType': '${error.runtimeType}',
+        if (error is DioException) ...{
+          'dioType': error.type.name,
+          if (error.error != null) 'causeType': '${error.error.runtimeType}',
+        },
         'expectedTransport':
             (kind == 'transport' || kind == 'timeout') &&
             expectedTransportFailure(error),
@@ -151,7 +157,7 @@ class HttpLogOperation {
     final paidContent = error is XmlyException && error.code == 'paid_content';
     final expectedNetwork =
         error is XmlyException &&
-        error.code == 'network' &&
+        const {'network', 'uncertain', 'network_error'}.contains(error.code) &&
         _failureCount == _failures.length &&
         _failures.every((failure) {
           AppLog.instance.trace(

@@ -602,7 +602,10 @@ class XmlyClient {
             AppLog.instance.linkError(limit, error);
             throw limit;
           }
-          if (!readOnly || externallyRetried || failures++ >= 4) {
+          if (!retryableTransport(error) ||
+              !readOnly ||
+              externallyRetried ||
+              failures++ >= 4) {
             final failure = XmlyException(
               readOnly ? 'network' : 'uncertain',
               readOnly ? '请求失败或超时' : '请求结果未知，请核对后重试',
@@ -620,7 +623,10 @@ class XmlyClient {
             throw failure;
           }
         } on IOException catch (error) {
-          if (!readOnly || externallyRetried || failures++ >= 4) {
+          if (!retryableTransport(error) ||
+              !readOnly ||
+              externallyRetried ||
+              failures++ >= 4) {
             final failure = XmlyException(
               readOnly ? 'network' : 'uncertain',
               readOnly ? '请求失败或超时' : '请求结果未知，请核对后重试',
@@ -879,6 +885,13 @@ class XmlyClient {
         diagnostic.apiRejected = true;
         try {
           if (code == '429') _rateLimit(origin, const Duration(seconds: 30));
+          if (method == 'POST' &&
+              origin == mobile &&
+              path == '/lite-mobile/audi/func/v1/config' &&
+              code == '-101' &&
+              payload['msg'] == '请勿重复请求') {
+            _rateLimit(origin, const Duration(seconds: 30));
+          }
           if (code == '401') {
             if (authenticated) _expire();
             throw const XmlyException(
