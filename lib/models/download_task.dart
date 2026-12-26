@@ -6,7 +6,6 @@ import "../services/app_log.dart";
 
 enum DownloadState {
   queued,
-  awaitingDebit,
   downloading,
   paused,
   processing,
@@ -25,10 +24,6 @@ class DownloadTask {
     required Map<String, dynamic> settings,
     required this.createdAt,
     this.state = DownloadState.queued,
-    this.costSeconds = 0,
-    this.expectedBalance,
-    this.userConfirmed = false,
-    this.needsConfirmation = false,
     this.error,
     this.errorCode,
     this.warning,
@@ -39,7 +34,6 @@ class DownloadTask {
     this.receivedBytes = 0,
     this.totalBytes,
     this.bytesPerSecond = 0,
-    this.receiptOperationId,
     this.finalPath,
     this.attemptedAccounts = const [],
   }) : settings = settings is _SettingsSnapshot
@@ -53,11 +47,10 @@ class DownloadTask {
   final Map<String, dynamic> settings;
   final DateTime createdAt;
   final DownloadState state;
-  final int costSeconds, receivedBytes;
-  final int? expectedBalance, totalBytes;
-  final bool userConfirmed, needsConfirmation, processingFailed;
-  final bool outputMissing, outputDeleted;
-  final String? error, warning, actualQuality, receiptOperationId, finalPath;
+  final int receivedBytes;
+  final int? totalBytes;
+  final bool processingFailed, outputMissing, outputDeleted;
+  final String? error, warning, actualQuality, finalPath;
   final String? errorCode;
   final double bytesPerSecond;
   final List<String> attemptedAccounts;
@@ -75,7 +68,6 @@ class DownloadTask {
     );
     return const {
       DownloadState.queued,
-      DownloadState.awaitingDebit,
       DownloadState.downloading,
       DownloadState.processing,
     }.contains(state);
@@ -85,20 +77,15 @@ class DownloadTask {
   DownloadTask copyWith({
     Track? track,
     DownloadState? state,
-    int? costSeconds,
     Map<String, dynamic>? settings,
     String? rootDirectory,
     String? accountIdentity,
     List<String>? attemptedAccounts,
-    Object? expectedBalance = _keep,
-    bool? userConfirmed,
-    bool? needsConfirmation,
     Object? error = _keep,
     Object? errorCode = _keep,
     int? receivedBytes,
     Object? totalBytes = _keep,
     double? bytesPerSecond,
-    Object? receiptOperationId = _keep,
     Object? finalPath = _keep,
     Object? warning = _keep,
     Object? actualQuality = _keep,
@@ -117,12 +104,6 @@ class DownloadTask {
       settings: settings ?? this.settings,
       createdAt: createdAt,
       state: state ?? this.state,
-      costSeconds: costSeconds ?? this.costSeconds,
-      expectedBalance: identical(expectedBalance, _keep)
-          ? this.expectedBalance
-          : expectedBalance as int?,
-      userConfirmed: userConfirmed ?? this.userConfirmed,
-      needsConfirmation: needsConfirmation ?? this.needsConfirmation,
       error: identical(error, _keep) ? this.error : error as String?,
       errorCode: identical(errorCode, _keep)
           ? (identical(error, _keep) ? this.errorCode : null)
@@ -139,9 +120,6 @@ class DownloadTask {
           ? this.totalBytes
           : totalBytes as int?,
       bytesPerSecond: bytesPerSecond ?? this.bytesPerSecond,
-      receiptOperationId: identical(receiptOperationId, _keep)
-          ? this.receiptOperationId
-          : receiptOperationId as String?,
       finalPath: identical(finalPath, _keep)
           ? this.finalPath
           : finalPath as String?,
@@ -159,10 +137,6 @@ class DownloadTask {
       'settings': settings,
       'createdAt': createdAt.toUtc().toIso8601String(),
       'state': state.name,
-      'costSeconds': costSeconds,
-      'expectedBalance': expectedBalance,
-      'userConfirmed': userConfirmed,
-      'needsConfirmation': needsConfirmation,
       'error': error,
       if (errorCode != null) 'errorCode': errorCode,
       'receivedBytes': receivedBytes,
@@ -173,7 +147,6 @@ class DownloadTask {
       'outputMissing': outputMissing,
       'outputDeleted': outputDeleted,
       'bytesPerSecond': bytesPerSecond,
-      'receiptOperationId': receiptOperationId,
       'finalPath': finalPath,
       'attemptedAccounts': attemptedAccounts,
     };
@@ -205,12 +178,17 @@ class DownloadTask {
         value['settings'] is! Map ||
         rate is! num ||
         !rate.isFinite ||
-        rate < 0 ||
-        value['userConfirmed'] is! bool ||
-        value['needsConfirmation'] is! bool) {
+        rate < 0) {
       throw const FormatException('下载任务资料无效');
     }
     try {
+      // A state removed by an earlier version cannot keep the queue from loading.
+      final state = DownloadState.values.where((item) {
+        AppLog.instance.trace(
+          "lib/models/download_task.dart::DownloadTask.factory:fromJson.closure#1",
+        );
+        return item.name == value['state'];
+      }).firstOrNull;
       return DownloadTask(
         id: value['id'] as String,
         accountIdentity: value['accountIdentity'] as String,
@@ -218,13 +196,7 @@ class DownloadTask {
         rootDirectory: value['rootDirectory'] as String,
         settings: Map<String, dynamic>.from(value['settings'] as Map),
         createdAt: DateTime.parse(value['createdAt'] as String),
-        state: DownloadState.values.byName(value['state'] as String),
-        costSeconds: integer('costSeconds'),
-        expectedBalance: value['expectedBalance'] == null
-            ? null
-            : integer('expectedBalance'),
-        userConfirmed: value['userConfirmed'] as bool,
-        needsConfirmation: value['needsConfirmation'] as bool,
+        state: state ?? DownloadState.paused,
         error: value['error'] as String?,
         errorCode: value['errorCode'] as String?,
         receivedBytes: integer('receivedBytes'),
@@ -235,7 +207,6 @@ class DownloadTask {
         outputDeleted: value['outputDeleted'] as bool? ?? false,
         totalBytes: value['totalBytes'] == null ? null : integer('totalBytes'),
         bytesPerSecond: rate.toDouble(),
-        receiptOperationId: value['receiptOperationId'] as String?,
         finalPath: value['finalPath'] as String?,
         attemptedAccounts: List<String>.unmodifiable(
           (value['attemptedAccounts'] as List? ?? const []).cast<String>(),

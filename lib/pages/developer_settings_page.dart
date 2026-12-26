@@ -516,7 +516,7 @@ class _DeveloperSettingsPageState extends State<DeveloperSettingsPage> {
                             AppLog.instance.trace(
                               "lib/pages/developer_settings_page.dart::_DeveloperSettingsPageState.build.closure#1.closure#1.closure#5",
                             );
-                            _save('promptLogUpload', value);
+                            unawaited(_save('promptLogUpload', value));
                           },
                   ),
                 ),

@@ -2724,13 +2724,14 @@ class XmlyClient {
     Quota? reward;
     if (officiallyPaid && info['isAuthorized'] != true) {
       _requireAccount();
-      reward = await queryQuota();
-      if (!reward.newDevice && reward.remainingSeconds <= 0)
-        throw const XmlyException(
-          'insufficient_quota',
-          '听时不足，请前往官方 App 获取听时',
-          definitive: true,
+      try {
+        reward = await AppLog.instance.runWithErrorScope(
+          queryQuota,
+          localOnly: true,
         );
+      } catch (_) {
+        reward = null;
+      }
       info = await runZoned(() {
         AppLog.instance.trace(
           'lib/api/xmly_client.dart::XmlyClient._resolveOnce.closure#1',

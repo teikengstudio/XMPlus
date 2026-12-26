@@ -9,13 +9,11 @@ import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
-import '../api/xmly_client.dart';
 import '../models/xmly_models.dart';
 import '../models/download_task.dart';
 import '../services/account_service.dart';
 import '../services/playback_policy.dart';
 import '../services/download_service.dart' show DownloadAlbumJob;
-import '../services/usage_ledger.dart';
 import 'app_storage.dart';
 import 'credential_store.dart';
 import "../services/app_log.dart";
@@ -233,15 +231,12 @@ class ConfigArchive {
     );
 
     var stopped = false;
-    XmlyClient? checkingAccount;
     unawaited(
       cancelled?.then((_) {
         AppLog.instance.trace(
           "lib/storage/config_archive.dart::ConfigArchive.inspect.closure#1",
         );
         stopped = true;
-        // These clients belong to the preview, never to the active accounts.
-        checkingAccount?.close();
       }),
     );
     void checkCancelled() {
@@ -306,22 +301,6 @@ class ConfigArchive {
     } catch (_) {
       throw const ConfigArchiveException('备份无效、已损坏，或超过 64 MiB；仅支持 XMPlus 备份');
     }
-    // No mutation, SMS, claim or report: candidate verification is config only.
-    final account = payload['account.json'] as Map?;
-    for (final record in account?['accounts'] as List? ?? const []) {
-      checkCancelled();
-      if ((record as Map)['credentials'] == null) continue;
-      final pair = Credentials.parse(record['credentials']);
-      final client = checkingAccount = XmlyClient(credentials: pair);
-      try {
-        final quota = await client.queryQuota();
-        if (quota.remainingSeconds < 0)
-          throw const ConfigArchiveException('备份账号无法核验');
-      } finally {
-        client.close();
-        checkingAccount = null;
-      }
-    }
     final missing = <String>{};
     Future<void> roots(Object? node) async {
       AppLog.instance.trace(
@@ -346,6 +325,7 @@ class ConfigArchive {
       }
     }
 
+    final account = payload['account.json'] as Map?;
     await roots(payload);
     checkCancelled();
     // The persisted legacy origin keeps archives from before UUID migration
@@ -356,17 +336,14 @@ class ConfigArchive {
     final summary = <String>[
       if (payload.containsKey('setting.json')) '替换应用设置',
       if (payload.containsKey('library.json')) '替换本地书签',
-      if (account != null)
-        '合并 ${(account['accounts'] as List).length} 个账号及账本，未完成任务保持暂停',
+      if (account != null) '合并 ${(account['accounts'] as List).length} 个账号',
       if (sameOrigin &&
           (account?['downloads'] != null ||
               (payload['library.json'] as Map?)?['downloads'] != null))
         '保留本机仍存在的已完成音频关联',
-      if (account != null) '现有未确认扣时和已确认收据不会删除',
       if (account?['downloads'] != null ||
           (payload['library.json'] as Map?)?['downloads'] != null)
-        '恢复下载记录及整专辑分页进度，未完成任务保持暂停并需重新确认',
-      if (account != null && !sameOrigin) '其他资料目录的下载收据仅作历史，不抵扣新下载',
+        '恢复下载记录及整专辑分页进度，未完成任务保持暂停',
       if ((payload['setting.json'] as Map?)?.containsKey('autoDownloads') ==
           true)
         '自动下载新声音需在本机重新开启',
@@ -437,8 +414,6 @@ class ConfigArchive {
         continue;
       final wasProcessing = originalState == 'processing';
       task['state'] = 'paused';
-      task['userConfirmed'] = false;
-      task['needsConfirmation'] = true;
       if (wasProcessing) task['processingFailed'] = true;
       task['bytesPerSecond'] = 0;
       task['retryAt'] = null;
@@ -562,8 +537,6 @@ class ConfigArchive {
           !RegExp(r'^[1-9][0-9]{0,19}$').hasMatch(data['uid'] as String) ||
           data.containsKey('ledger') && data['ledger'] is! Map)
         throw const FormatException();
-      if (data['ledger'] != null)
-        _validateLedger(_map(data['ledger']), identity);
       final pair = record['credentials'];
       if (pair != null) {
         final fields = _map(pair);
@@ -656,45 +629,6 @@ class ConfigArchive {
     }
   }
 
-  static void _validateLedger(Map<String, dynamic> ledger, String identity) {
-    AppLog.instance.trace(
-      "lib/storage/config_archive.dart::ConfigArchive._validateLedger",
-    );
-
-    final receipts = ledger['receipts'];
-    if (receipts != null) {
-      if (receipts is! List) throw const FormatException();
-      for (final raw in receipts) {
-        if (DownloadReceipt.fromJson(_map(raw)).accountIdentity != identity) {
-          throw const FormatException();
-        }
-      }
-    }
-    final pending = ledger['usage_pending'];
-    if (pending == null) return;
-    final operation = _map(pending);
-    // Online debt has no download task, and a persisted debt can have no watch.
-    if (operation['operationId'] is! String ||
-        (operation['operationId'] as String).isEmpty ||
-        operation['accountIdentity'] != identity ||
-        operation['trackId'] is! String ||
-        operation['seconds'] is! int ||
-        (operation['seconds'] as int) < 1 ||
-        (operation['seconds'] as int) > UsageLedger.maxSeconds ||
-        operation['balanceBefore'] is! int ||
-        (operation['balanceBefore'] as int) < 0 ||
-        (operation['balanceAfter'] != null &&
-            (operation['balanceAfter'] is! int ||
-                (operation['balanceAfter'] as int) < 0)) ||
-        operation['createdAt'] is! int ||
-        !{'submitting', 'uncertain'}.contains(operation['state'])) {
-      throw const FormatException();
-    }
-    if ((operation['trackId'] as String).isNotEmpty)
-      xmlyIdentifier(operation['trackId'] as String);
-    DateTime.fromMillisecondsSinceEpoch(operation['createdAt'] as int);
-  }
-
   static Map<String, dynamic> _map(Object? value) {
     AppLog.instance.trace(
       "lib/storage/config_archive.dart::ConfigArchive._map",
@@ -724,7 +658,6 @@ class ConfigArchive {
         if (_rootKeys.contains(entry.key) && entry.value is! String)
           throw const FormatException();
         if (const {
-              'usage_uncertain',
               'uncertain',
               'historical',
               'downloadExempt',
@@ -796,8 +729,6 @@ class ConfigArchive {
       "lib/storage/config_archive.dart::ConfigArchive._validateSettings",
     );
 
-    if (settings.containsKey('autoClaim') && settings['autoClaim'] is! bool)
-      throw const FormatException();
     if (settings.containsKey('showHotWords') &&
         settings['showHotWords'] is! bool)
       throw const FormatException();

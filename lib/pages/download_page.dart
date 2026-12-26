@@ -39,8 +39,6 @@ void _recordDownloadPageError(Object error, StackTrace stack) {
             'not_loaded',
             'credential_mismatch',
             'archive_invalid',
-            'quota_invalid',
-            'unsettled',
           }.contains(error.code)) ||
       (error is XmlyException &&
           const {
@@ -56,18 +54,12 @@ void _recordDownloadPageError(Object error, StackTrace stack) {
             'media_bitrate',
             'media_settings',
             'media_tags',
-            'receipt_required',
             'cache_paused',
             'cache_closed',
             'login_required',
             'login_expired',
             'auth_required',
             'missing_account',
-            'confirmation_required',
-            'confirmation_changed',
-            'insufficient_quota',
-            'usage_uncertain',
-            'original_account_required',
             'task_busy',
             'task_missing',
             'batch_invalid',
@@ -120,7 +112,7 @@ Future<({String identity, bool polling})?> _chooseDownloadAccount(
             children: [
               SwitchListTile(
                 title: const Text('轮询'),
-                subtitle: const Text('请求失败时尝试下一个账号；扣时结果不明时停止'),
+                subtitle: const Text('请求失败时尝试下一个账号'),
                 value: polling,
                 onChanged: (value) {
                   AppLog.instance.trace(
@@ -203,7 +195,6 @@ Future<void> requestDownloads(
     tracks,
     accountIdentity: account.identity,
     polling: account.polling,
-    previewBilling: false,
   );
   if (batch.items.isEmpty) {
     if (context.mounted) {
@@ -212,7 +203,7 @@ Future<void> requestDownloads(
     }
     return;
   }
-  await runtime.downloads.enqueue(batch, confirmed: true);
+  await runtime.downloads.enqueue(batch);
 }
 
 Future<void> requestAlbumDownloads(
@@ -239,7 +230,7 @@ Future<void> requestAlbumDownloads(
     accountIdentity: account.identity,
     polling: account.polling,
   );
-  await runtime.downloads.enqueue(batch, confirmed: true);
+  await runtime.downloads.enqueue(batch);
 }
 
 Future<bool> deleteDownloadedAudio(
@@ -431,9 +422,8 @@ Future<void> setAlbumAutoDownload(
           child: Text(
             '${title.isEmpty ? "此专辑" : title}\n账号 $label\n\n'
             '开启后，启动应用或打开专辑时检查更新，只下载开启后新增的声音，不补下已有集数。\n\n'
-            '始终使用此账号及正常下载规则。奖励内容会逐集预扣整首听时，未来新增声音不再逐次询问；'
-            '失败或取消不自动退回。余额不足、登录失效或扣时结果未知时停止，不切换账号或重试扣时。\n\n'
-            '可随时关闭；已加入的任务和扣时记录保留。',
+            '始终使用此账号及正常下载规则，失败会保留任务等待重试。\n\n'
+            '可随时关闭；已加入的任务记录保留。',
           ),
         ),
         actions: [
@@ -461,113 +451,6 @@ Future<void> setAlbumAutoDownload(
   );
   if (accepted == true && context.mounted)
     await service.setEnabled(identity, albumId, confirmed: true);
-}
-
-Future<bool> confirmDownloadBatch(
-  BuildContext context,
-  DownloadBatch batch,
-) async {
-  AppLog.instance.trace("lib/pages/download_page.dart::confirmDownloadBatch");
-
-  if (batch.items.isEmpty && batch.albumId == null) {
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('所选声音已在下载列表中')));
-    return false;
-  }
-  return await showDialog<bool>(
-        context: context,
-        builder: (context) {
-          AppLog.instance.trace(
-            "lib/pages/download_page.dart::confirmDownloadBatch.closure#1",
-          );
-          return AlertDialog(
-            scrollable: true,
-            title: Text(
-              batch.albumId == null ? '下载 ${batch.items.length} 集' : '下载整个专辑',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            content: SizedBox(
-              width: 480,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (batch.albumId != null) ...[
-                    Text(
-                      '共 ${batch.albumTotalCount ?? "未知"} 集，首批 ${batch.items.length} 集。'
-                      '当前页处理结束后再请求下一页，单集失败不影响其余声音。',
-                    ),
-                    const SizedBox(height: 8),
-                    const Text('后续每页继续按正常规则逐集扣时；已下载声音自动跳过，可随时暂停。'),
-                    const SizedBox(height: 8),
-                  ],
-                  Text(
-                    batch.totalSeconds == 0
-                        ? '本批预览无需扣除奖励听时'
-                        : '本批预计扣除 ${batch.totalSeconds} 秒（按实际使用的账号逐集扣除）',
-                  ),
-                  if (batch.totalSeconds > 0) ...[
-                    const SizedBox(height: 8),
-                    const Text('逐集扣除整首时长，下载失败或取消不自动退回。原任务重试不会重复扣时。'),
-                  ],
-                  if (batch.items.isNotEmpty) const SizedBox(height: 12),
-                  if (batch.items.isNotEmpty)
-                    SizedBox(
-                      height: (batch.items.length * 72.0).clamp(72.0, 260.0),
-                      child: AppScrollbar(
-                        child: ListView.builder(
-                          itemCount: batch.items.length,
-                          itemBuilder: (_, index) {
-                            AppLog.instance.trace(
-                              "lib/pages/download_page.dart::confirmDownloadBatch.closure#1.closure#1",
-                            );
-
-                            final item = batch.items[index];
-                            return ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              title: Text(
-                                item.track.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Text(
-                                item.error ??
-                                    '${item.accountIdentity != batch.accountIdentity ? "已切换账号 · " : ""}${item.seconds} 秒',
-                              ),
-                            );
-                          },
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () {
-                  AppLog.instance.trace(
-                    "lib/pages/download_page.dart::confirmDownloadBatch.closure#1.closure#2",
-                  );
-                  Navigator.pop(context, false);
-                },
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () {
-                  AppLog.instance.trace(
-                    "lib/pages/download_page.dart::confirmDownloadBatch.closure#1.closure#3",
-                  );
-                  Navigator.pop(context, true);
-                },
-                child: Text(batch.totalSeconds > 0 ? '确认扣时并下载' : '下载'),
-              ),
-            ],
-          );
-        },
-      ) ==
-      true;
 }
 
 class DownloadPage extends StatefulWidget {
@@ -882,27 +765,11 @@ class _DownloadPageState extends State<DownloadPage> {
       if (mounted) await _recheckAvailability();
       return;
     }
-    if (task.state == DownloadState.awaitingDebit && task.needsConfirmation) {
-      // Drain the worker that reported the changed fee before preparing again.
-      await widget.runtime.pauseDownload(task.id);
-      task = _service.task(task.id);
-    }
-    if (task.state != DownloadState.failed &&
-        task.state != DownloadState.paused &&
-        task.state != DownloadState.cancelled)
-      return;
     if (task.processingFailed) {
       await _service.retry(task.id);
       return;
     }
-    if (task.needsConfirmation || !task.userConfirmed) {
-      final batch = await _service.prepareRetry(task.id);
-      if (!mounted) return;
-      if (!await confirmDownloadBatch(context, batch) || !mounted) return;
-      await _service.enqueue(batch, confirmed: true);
-    } else {
-      await _service.retry(task.id);
-    }
+    await _service.retry(task.id);
   }
 
   Future<void> _adjustProcessing(DownloadTask task) async {
@@ -952,7 +819,7 @@ class _DownloadPageState extends State<DownloadPage> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const Text('仅重跑处理，不重新取流或扣时。'),
+                      const Text('仅重跑处理，不重新取流。'),
                       DropdownButton<String>(
                         isExpanded: true,
                         value: format,
@@ -1119,7 +986,7 @@ class _DownloadPageState extends State<DownloadPage> {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
-          content: Text('${task.track.title}\n清除本任务缓存并重新核验权限，成品和扣时记录会保留。'),
+          content: Text('${task.track.title}\n清除本任务缓存并重新核验权限，成品会保留。'),
           actions: [
             TextButton(
               onPressed: () {
@@ -1166,7 +1033,7 @@ class _DownloadPageState extends State<DownloadPage> {
             overflow: TextOverflow.ellipsis,
           ),
           content: SelectableText(
-            '${task.track.title}\n${task.rootDirectory}\n旧缓存不自动移动，原扣时记录保留。',
+            '${task.track.title}\n${task.rootDirectory}\n旧缓存不自动移动。',
           ),
           actions: [
             TextButton(
@@ -1259,11 +1126,8 @@ class _DownloadPageState extends State<DownloadPage> {
           } else {
             await _retry(current);
             final after = _service.task(task.id);
-            if (after.state != DownloadState.completed &&
-                (!after.active ||
-                    after.state == DownloadState.awaitingDebit &&
-                        after.needsConfirmation)) {
-              failures.add('${task.track.title}：未继续，可能已取消确认');
+            if (after.state != DownloadState.completed && !after.active) {
+              failures.add('${task.track.title}：未继续');
               continue;
             }
           }
@@ -1830,10 +1694,10 @@ class _DownloadPageState extends State<DownloadPage> {
             ),
             content: Text(
               task != null
-                  ? '停止并永久删除此任务记录，不能再恢复任务。已下载文件、缓存和扣时记录保留，不自动退款。${task.state == DownloadState.completed ? '此记录也会从“已下载”列表移除，磁盘音频不会删除。' : ''}'
+                  ? '停止并永久删除此任务记录，不能再恢复任务。已下载文件、缓存保留，不自动退款。${task.state == DownloadState.completed ? '此记录也会从“已下载”列表移除，磁盘音频不会删除。' : ''}'
                   : selectedTasks != null
-                  ? '停止并永久删除选中的任务记录，不能恢复任务。已下载文件、缓存和扣时记录保留，不自动退款。'
-                  : '停止${all ? '所有' : '此专辑的'}后续分页，永久删除${all ? '全部' : '此专辑的'}未完成任务。已完成记录、已下载文件、缓存和扣时记录保留，不自动退款。',
+                  ? '停止并永久删除选中的任务记录，不能恢复任务。已下载文件、缓存保留，不自动退款。'
+                  : '停止${all ? '所有' : '此专辑的'}后续分页，永久删除${all ? '全部' : '此专辑的'}未完成任务。已完成记录、已下载文件、缓存保留，不自动退款。',
             ),
             actions: [
               TextButton(
@@ -2089,7 +1953,7 @@ class _DownloadPageState extends State<DownloadPage> {
                 '共 ${groups.length} 个路径，预计释放 ${_bytes(estimatedBytes)}'
                 '${unknownSizes > 0 ? "（另有 $unknownSizes 个路径大小未知或文件已缺失）" : ""}。\n\n'
                 '${hiddenSelected > 0 ? "其中 $hiddenSelected 条已选声音不在当前搜索结果中，也将删除其音频。\n\n" : ""}'
-                '正在使用这些文件的播放会停止。任务和扣时记录保留；缺失文件不会记为主动删除。',
+                '正在使用这些文件的播放会停止。任务记录保留；缺失文件不会记为主动删除。',
               ),
               actions: [
                 TextButton(
@@ -3093,12 +2957,9 @@ class _DownloadPageState extends State<DownloadPage> {
         : ((total - task.receivedBytes).clamp(0, total) / task.bytesPerSecond)
               .ceil();
     final retryLabel = switch (task.state) {
-      DownloadState.awaitingDebit when task.needsConfirmation => '重新获取',
       DownloadState.paused || DownloadState.failed =>
         task.processingFailed
             ? '重试处理'
-            : task.needsConfirmation
-            ? '重新获取'
             : task.state == DownloadState.paused
             ? '继续'
             : '重试',
@@ -3218,9 +3079,7 @@ class _DownloadPageState extends State<DownloadPage> {
           spacing: 8,
           runSpacing: 8,
           children: [
-            if (task.active &&
-                !(task.state == DownloadState.awaitingDebit &&
-                    task.needsConfirmation))
+            if (task.active)
               TextButton(
                 onPressed: () {
                   AppLog.instance.trace(
@@ -3366,7 +3225,6 @@ String _state(DownloadState state) {
   AppLog.instance.trace("lib/pages/download_page.dart::_state");
   return switch (state) {
     DownloadState.queued => '等待中',
-    DownloadState.awaitingDebit => '等待扣时确认',
     DownloadState.downloading => '下载中',
     DownloadState.paused => '已暂停',
     DownloadState.processing => '处理中',

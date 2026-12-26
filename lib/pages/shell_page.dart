@@ -121,8 +121,6 @@ class _ShellPageState extends State<ShellPage> {
                   'not_loaded',
                   'credential_mismatch',
                   'archive_invalid',
-                  'quota_invalid',
-                  'unsettled',
                 }.contains(error.code)) ||
             (error is StorageException &&
                 const {'too_large', 'secret_in_state'}.contains(error.code)) ||
@@ -135,12 +133,6 @@ class _ShellPageState extends State<ShellPage> {
                   'login_expired',
                   'auth_required',
                   'missing_account',
-                  'confirmation_required',
-                  'confirmation_changed',
-                  'insufficient_quota',
-                  'usage_uncertain',
-                  'original_account_required',
-                  'receipt_required',
                   'task_busy',
                   'batch_invalid',
                   'catalogue_limit',

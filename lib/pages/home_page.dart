@@ -48,10 +48,6 @@ void _recordHomeError(
         'account_changed',
         'account_mismatch',
         'missing_account',
-        'confirmation_required',
-        'confirmation_changed',
-        'insufficient_quota',
-        'usage_uncertain',
         'rate_limited',
         'queue_full',
         'catalogue_limit',
@@ -583,7 +579,9 @@ class _HomePageState extends State<HomePage> {
                                             "lib/pages/home_page.dart::_HomePageState._recommendations.closure#1.closure#1",
                                           );
                                           if (channel.pageId != _pageId) {
-                                            unawaited(_loadHome(channel.pageId));
+                                            unawaited(
+                                              _loadHome(channel.pageId),
+                                            );
                                           }
                                         },
                                       ),
@@ -634,10 +632,12 @@ class _HomePageState extends State<HomePage> {
                                                     );
                                                     if (tabsCurrent &&
                                                         tab.tabId != _tabId) {
-                                                      unawaited(_loadHome(
-                                                        _pageId!,
-                                                        tabId: tab.tabId,
-                                                      ));
+                                                      unawaited(
+                                                        _loadHome(
+                                                          _pageId!,
+                                                          tabId: tab.tabId,
+                                                        ),
+                                                      );
                                                     }
                                                   },
                                                 ),

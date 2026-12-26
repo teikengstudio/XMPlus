@@ -322,10 +322,7 @@ class MediaProcessor {
     if (expectedDuration > 0 &&
         expectedDuration - _duration(input) >
             math.max(5.0, expectedDuration * 0.05)) {
-      throw const XmlyException(
-        'media_incomplete',
-        '音频时长明显短于标注时长，请重新获取音频；已有扣时收据保留',
-      );
+      throw const XmlyException('media_incomplete', '音频时长明显短于标注时长，请重新获取音频');
     }
     final sourceAudio = _audio(input);
     final media = xmlyMap(task.settings['media']);

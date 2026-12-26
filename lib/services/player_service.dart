@@ -62,11 +62,6 @@ class PlaybackSource {
   final Future<void> Function()? release;
 }
 
-/// A declined charge is a user decision, not a failed playback operation.
-class _DownloadDeclined extends DownloadStopped {
-  const _DownloadDeclined();
-}
-
 /// Replace only consecutive progress samples, never device state boundaries.
 class _PendingAudioObservation {
   _PendingAudioObservation(
@@ -114,7 +109,6 @@ class PlayerService {
     required this.anonymous,
     AudioDriver? driver,
     this.prepareDownload,
-    this.confirmDownload,
     this.exitApplication,
     DateTime Function()? clock,
   }) : _driver = driver ?? MediaKitAudioDriver(),
@@ -219,7 +213,6 @@ class PlayerService {
   final AudioDriver _driver;
   final Future<DownloadBatch> Function(List<Track>, {String? accountIdentity})?
   prepareDownload;
-  final Future<bool> Function(DownloadBatch)? confirmDownload;
   final Future<void> Function()? exitApplication;
   final DateTime Function() _clock;
   final PlaybackPolicy policy;
@@ -245,7 +238,6 @@ class PlayerService {
   String _appliedLoopMode = 'off';
   int? _orderLoadingRequest;
   Completer<void> _requestChanged = Completer<void>();
-  int? _downloadConfirmationRequest;
   int cursor = -1, generation = 0;
   int _request = 0, _epoch = 0, _advanceIntent = 0;
   String sourceAlbumId = '';
@@ -615,9 +607,6 @@ class PlayerService {
               'client_closed',
               'login_required',
               'login_expired',
-              'confirmation_required',
-              'usage_uncertain',
-              'insufficient_quota',
               'invalid_album',
               'invalid_page',
               'invalid_feed',
@@ -658,14 +647,8 @@ class PlayerService {
           return '付费内容，不可播放。若要反馈请提交在官方极速版中正常播放的截图';
         case 'file_missing':
           return '音频文件已丢失，请重新下载';
-        case 'usage_uncertain':
-          return '请先核对未确认的听时扣除';
-        case 'insufficient_quota':
-          return '听时不足，请在官方 App 获取听时';
         case 'rate_limited':
           return '请求过于频繁，请稍后重试';
-        case 'confirmation_required':
-          return '请先确认边听边下的整集听时';
         case 'invalid_album':
         case 'invalid_page':
         case 'missing_track':
@@ -1996,8 +1979,6 @@ class PlayerService {
     bool startPlaying = true,
     bool resuming = false,
     String? localTaskId,
-    DownloadBatch? confirmedDownload,
-    bool allowDownloadConfirmation = true,
   }) async {
     AppLog.instance.trace(
       "lib/services/player_service.dart::PlayerService._openCurrent",
@@ -2017,8 +1998,6 @@ class PlayerService {
         startPlaying: startPlaying,
         resuming: resuming,
         localTaskId: localTaskId,
-        confirmedDownload: confirmedDownload,
-        allowDownloadConfirmation: allowDownloadConfirmation,
       );
       if (request == _request && _source != null) {
         _startSeekPosition = null;
@@ -2050,8 +2029,6 @@ class PlayerService {
     bool startPlaying = true,
     required bool resuming,
     String? localTaskId,
-    DownloadBatch? confirmedDownload,
-    bool allowDownloadConfirmation = true,
   }) async {
     AppLog.instance.trace(
       "lib/services/player_service.dart::PlayerService._openCurrentSource",
@@ -2092,8 +2069,6 @@ class PlayerService {
                 listenAndDownload,
                 request,
                 existingTaskId: preferredPrepaid,
-                confirmedDownload: confirmedDownload,
-                allowDownloadConfirmation: allowDownloadConfirmation,
               );
       },
       discard: (source) async {
@@ -2149,7 +2124,6 @@ class PlayerService {
       final resume = saved ?? knownProgress?.position ?? 0.0;
       await ledger.startWatch(
         identity: source.identity,
-        trackId: track.id,
         requiresReward: source.requiresReward,
         prepaid: source.kind != 'online',
         speed: settings.speed,
@@ -2300,8 +2274,6 @@ class PlayerService {
     bool save,
     int request, {
     String? existingTaskId,
-    DownloadBatch? confirmedDownload,
-    bool allowDownloadConfirmation = true,
   }) async {
     AppLog.instance.trace(
       "lib/services/player_service.dart::PlayerService._prepare",
@@ -2317,13 +2289,7 @@ class PlayerService {
       return task.track.id == track.id && task.state == DownloadState.completed;
     });
     if (!missingDownload && (save || existingTaskId != null)) {
-      return _prepareDownload(
-        track,
-        request,
-        existingTaskId: existingTaskId,
-        confirmedDownload: confirmedDownload,
-        allowDownloadConfirmation: allowDownloadConfirmation,
-      );
+      return _prepareDownload(track, request, existingTaskId: existingTaskId);
     }
     final identity = _clientForIdentity(_queueAccountIdentities[track.id])
         .identity;
@@ -2472,58 +2438,10 @@ class PlayerService {
     }).firstOrNull;
   }
 
-  Future<DownloadBatch> _confirmDownload(Track track, int request) async {
-    AppLog.instance.trace(
-      'lib/services/player_service.dart::PlayerService._confirmDownload',
-    );
-    if (_closed ||
-        request != _request ||
-        !effectiveSettings.listenAndDownload) {
-      throw const DownloadStopped();
-    }
-    final prepare = prepareDownload;
-    final confirm = confirmDownload;
-    if (prepare == null || confirm == null) {
-      throw const XmlyException('confirmation_required', '请先确认边听边下');
-    }
-    _downloadConfirmationRequest = request;
-    try {
-      final batch = await prepare([
-        track,
-      ], accountIdentity: _queueAccountIdentities[track.id]);
-      if (_closed ||
-          request != _request ||
-          !effectiveSettings.listenAndDownload) {
-        throw const DownloadStopped();
-      }
-      final confirmed = await confirm(batch);
-      // A late dialog result cannot authorize work for a superseded request.
-      if (_closed ||
-          request != _request ||
-          !effectiveSettings.listenAndDownload) {
-        throw const DownloadStopped();
-      }
-      if (!confirmed) {
-        if (_source == null) {
-          status = '已取消边听边下';
-          _sourceWarning = null;
-        }
-        throw const _DownloadDeclined();
-      }
-      return batch;
-    } finally {
-      if (_downloadConfirmationRequest == request) {
-        _downloadConfirmationRequest = null;
-      }
-    }
-  }
-
   Future<PlaybackSource> _prepareDownload(
     Track track,
     int request, {
     String? existingTaskId,
-    DownloadBatch? confirmedDownload,
-    bool allowDownloadConfirmation = true,
   }) async {
     AppLog.instance.trace(
       "lib/services/player_service.dart::PlayerService._prepareDownload",
@@ -2537,27 +2455,20 @@ class PlayerService {
           ? downloads.task(existingTaskId)
           : _downloadTask(track);
       if (task == null) {
-        // Settings already confirmed while the original source was intact.
-        // If its reusable download disappeared, require a fresh user action
-        // rather than showing a second dialog after stopping that source.
-        if (confirmedDownload == null && !allowDownloadConfirmation) {
-          throw const XmlyException(
-            'confirmation_required',
-            '下载任务已变化，请重新开启边听边下',
-          );
+        final prepare = prepareDownload;
+        if (prepare == null || !effectiveSettings.listenAndDownload) {
+          throw const XmlyException('download_unavailable', '无法准备边听边下');
         }
-        final batch =
-            confirmedDownload ?? await _confirmDownload(track, request);
+        final batch = await prepare([
+          track,
+        ], accountIdentity: _queueAccountIdentities[track.id]);
         if (_closed ||
             request != _request ||
             !effectiveSettings.listenAndDownload) {
           throw const DownloadStopped();
         }
-        _sourceWarning = '边听边下按整集预扣听时，已产生的在线听时不会抵扣';
-        _notify();
         await downloads.enqueue(
           batch,
-          confirmed: true,
           beforeStart: (items) async {
             AppLog.instance.trace(
               "lib/services/player_service.dart::PlayerService._prepareDownload.closure#1",
@@ -2581,7 +2492,6 @@ class PlayerService {
           },
         );
         if (_closed || request != _request) throw const DownloadStopped();
-        // Preview polling may select a different account for this track.
         final selectedIdentity =
             batch.items
                 .where((item) {
@@ -2617,7 +2527,7 @@ class PlayerService {
       }
       downloads.prioritize(task.id);
       if (!task.active) {
-        if (task.needsConfirmation && task.errorCode == 'paid_content') {
+        if (task.errorCode == 'paid_content') {
           throw const XmlyException(
             'paid_content',
             '付费内容，不可播放。若要反馈请提交在官方极速版中正常播放的截图',
@@ -2806,8 +2716,7 @@ class PlayerService {
           return;
         }
         if (sourceKind != 'local' &&
-            (ledger.needsRestart ||
-                _source!.taskId != null ||
+            (_source!.taskId != null ||
                 await _admission(request, () {
                       AppLog.instance.trace(
                         "lib/services/player_service.dart::PlayerService.resume.closure#1.closure#1.closure#1",
@@ -3872,15 +3781,11 @@ class PlayerService {
     });
   }
 
-  /// Returns false only when the current source-change confirmation is declined.
   Future<bool> applySettings({bool updateSource = true}) async {
     AppLog.instance.trace(
       "lib/services/player_service.dart::PlayerService.applySettings",
     );
     // A later setting must release the command lock held by an older dialog.
-    if (updateSource && _downloadConfirmationRequest == _request) {
-      _newRequest(keepStartPosition: true);
-    }
     final request = _request;
     var accepted = true;
     await _run(() {
@@ -3898,41 +3803,6 @@ class PlayerService {
             _source != null &&
             settings.listenAndDownload &&
             sourceKind == 'online';
-        DownloadBatch? confirmedDownload;
-        if (switchSource) {
-          final track = current!;
-          final local = await _admission(request, () {
-            AppLog.instance.trace(
-              'lib/services/player_service.dart::PlayerService.applySettings.closure#1.closure#1.closure#1',
-            );
-            return _downloaded(track);
-          });
-          final missingDownload = downloads.tasks.any((task) {
-            AppLog.instance.trace(
-              'lib/services/player_service.dart::PlayerService.applySettings.closure#1.closure#1.closure#2',
-            );
-            return task.track.id == track.id &&
-                task.state == DownloadState.completed;
-          });
-          if (local == null &&
-              !missingDownload &&
-              _downloadTask(track) == null) {
-            try {
-              // Confirm before pausing, settling billing, or releasing the
-              // online source. Declining leaves playback exactly as it was.
-              confirmedDownload = await _admission(request, () {
-                AppLog.instance.trace(
-                  'lib/services/player_service.dart::PlayerService.applySettings.closure#1.closure#1.closure#3',
-                );
-                return _confirmDownload(track, request);
-              });
-            } on _DownloadDeclined {
-              accepted = false;
-              return;
-            }
-          }
-          if (_closed || request != _request) throw const DownloadStopped();
-        }
         _applyPlaybackPolicy(settings);
         if (AppLog.instance.level == AppLogLevel.debug) {
           _command('applySettings', {
@@ -3972,8 +3842,6 @@ class PlayerService {
             resumePosition: saved,
             manualReplay: _manualChapterPosition,
             startPlaying: wasPlaying,
-            confirmedDownload: confirmedDownload,
-            allowDownloadConfirmation: false,
           );
         }
         _notify();

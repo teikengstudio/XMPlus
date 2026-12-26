@@ -100,9 +100,6 @@ class OfficialProgress {
           'history_interrupted',
           'login_required',
           'login_expired',
-          'confirmation_required',
-          'usage_uncertain',
-          'insufficient_quota',
           'cancelled',
           'client_closed',
         }.contains(error.code))

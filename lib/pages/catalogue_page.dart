@@ -57,10 +57,6 @@ void _recordCatalogueError(
         'account_changed',
         'account_mismatch',
         'missing_account',
-        'confirmation_required',
-        'confirmation_changed',
-        'insufficient_quota',
-        'usage_uncertain',
         'rate_limited',
         'rejected',
         'permission_denied',
@@ -79,7 +75,6 @@ void _recordCatalogueError(
         'catalogue_changed',
         'track_position_missing',
         'task_busy',
-        'original_account_required',
       }.contains(error.code);
   log.write(
     recoverable || expected ? AppLogLevel.warning : AppLogLevel.error,

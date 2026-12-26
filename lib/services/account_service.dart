@@ -34,7 +34,6 @@ class AccountService {
     required this.secrets,
     this.quiesce,
     this.quiesceForRestore,
-    this.settle,
     this.prepareAccountChange,
     XmlyClient Function(Credentials credentials)? clientFactory,
   }) : _clientFactory = clientFactory ?? _defaultClient {
@@ -63,12 +62,8 @@ class AccountService {
   /// Pause producers and capture local usage without settling unknown reports.
   final Future<void> Function()? quiesceForRestore;
 
-  /// Settle actual old-account usage; must throw if settlement is incomplete.
-  final Future<void> Function()? settle;
-
-  /// Pause only this account's live users; capture or settle its usage.
-  final Future<void> Function(String identity, {required bool preserveUsage})?
-  prepareAccountChange;
+  /// Pause only this account's live users.
+  final Future<void> Function(String identity)? prepareAccountChange;
   final Lock _accounts = Lock();
   final Map<String, XmlyClient> _clients = {};
   final Set<String> _missingCredentials = {};
@@ -296,16 +291,6 @@ class AccountService {
             throw const AccountException('corrupt', '主账号资料无效，请恢复备份');
           }
           await _migrateLegacyCredentials(restored, legacyRefs);
-          // A process cannot prove a POST completed across a crash.
-          final recover = _containsSubmitting(accounts);
-          if (recover) {
-            await storage.transaction((state) {
-              AppLog.instance.trace(
-                "lib/services/account_service.dart::AccountService.load.closure#1.closure#1.closure#1",
-              );
-              if (recover) _recoverSubmitting(state['accounts']);
-            });
-          }
           _clients.addAll(restored);
           _missingCredentials.addAll(missing);
           _loaded = true;
@@ -487,12 +472,8 @@ class AccountService {
         var operationFailed = false;
         String? newRef;
         try {
-          final quota = await candidate.queryQuota();
-          if (quota.remainingSeconds < 0) {
-            throw const AccountException('quota_invalid', '无法核验账号可用听时');
-          }
           if (_clients.containsKey(identity)) {
-            await _prepareChange(identity: identity, preserveUsage: true);
+            await _prepareChange(identity: identity);
           }
           final previous = (storage.state['accounts'] as Map)[identity] as Map?;
           final oldRef = previous?['credentialRef'] as String?;
@@ -549,7 +530,6 @@ class AccountService {
               'deviceHint': credentials.deviceId.length <= 4
                   ? '****'
                   : '…${credentials.deviceId.substring(credentials.deviceId.length - 4)}',
-              'quota': quota.toJson(),
               'archived': false,
             });
             record.putIfAbsent('ledger', () {
@@ -652,7 +632,6 @@ class AccountService {
         }
         _ensureLoaded();
         final candidates = <String, XmlyClient>{};
-        final quotas = <String, Quota>{};
         final refs = <String, String>{};
         var committed = false;
         try {
@@ -668,20 +647,12 @@ class AccountService {
             }
             final candidate = _clientFactory(credentials);
             candidates[identity] = candidate;
-            final quota = await candidate.queryQuota();
-            if (quota.remainingSeconds < 0) {
-              throw const AccountException('quota_invalid', '无法核验备份账号');
-            }
-            quotas[identity] = quota;
             refs[identity] = '$_prefix$identity.${const Uuid().v4()}';
           }
-          if (quiesceForRestore == null &&
-              (quiesce == null ||
-                  settle == null ||
-                  _containsUnknown(storage.state['accounts']))) {
+          if (quiesceForRestore == null && quiesce == null) {
             throw const AccountException(
               'integration_required',
-              '请先连接备份恢复的任务暂停及听时保存服务',
+              '请先连接备份恢复的任务暂停服务',
             );
           }
           _admissionPaused = true;
@@ -689,7 +660,6 @@ class AccountService {
             await quiesceForRestore!();
           } else {
             await quiesce!();
-            await settle!();
           }
           final restoredDownloads = downloads == null
               ? null
@@ -762,34 +732,11 @@ class AccountService {
               final incoming = Map<String, dynamic>.from(
                 imported['record'] as Map,
               )..remove('credentialRef');
-              _recoverSubmitting(incoming);
-              if (!sameOrigin) _historicReceipts(incoming);
               final merged =
                   _mergeArchive(incoming, existing) as Map<String, dynamic>;
-              if (records.containsKey(identity)) {
-                // Online debt is a current balance, not an append-only receipt.
-                // Even absent local fields must not be resurrected by an old backup.
-                final ledger = Map<String, dynamic>.from(
-                  merged['ledger'] as Map? ?? {},
-                );
-                final current = existing['ledger'] as Map? ?? const {};
-                ledger.removeWhere((key, _) {
-                  AppLog.instance.trace(
-                    "lib/services/account_service.dart::AccountService.restoreArchive.closure#1.closure#1.closure#3.closure#1",
-                  );
-                  return key.startsWith('usage_');
-                });
-                ledger.addAll({
-                  for (final entry in current.entries)
-                    if (entry.key is String &&
-                        (entry.key as String).startsWith('usage_'))
-                      entry.key as String: entry.value,
-                });
-                merged['ledger'] = ledger;
-              }
               merged.putIfAbsent('ledger', () {
                 AppLog.instance.trace(
-                  "lib/services/account_service.dart::AccountService.restoreArchive.closure#1.closure#1.closure#3.closure#2",
+                  "lib/services/account_service.dart::AccountService.restoreArchive.closure#1.closure#1.closure#3.closure#1",
                 );
                 return <String, dynamic>{};
               });
@@ -803,7 +750,6 @@ class AccountService {
                   'deviceHint': credentials.deviceId.length <= 4
                       ? '****'
                       : '…${credentials.deviceId.substring(credentials.deviceId.length - 4)}',
-                  'quota': quotas[identity]!.toJson(),
                   'archived': false,
                 });
                 (state['credentialCleanup'] as List).remove(ref);
@@ -905,34 +851,7 @@ class AccountService {
     return restored;
   }
 
-  static void _historicReceipts(Object? node) {
-    AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._historicReceipts",
-    );
-
-    if (node is Map) {
-      if (node['operationId'] is String &&
-          node['trackId'] is String &&
-          node['taskId'] is String) {
-        node['historical'] = true;
-        node['downloadExempt'] = false;
-        if (node['state'] == 'confirmed') {
-          node['originalState'] = 'confirmed';
-          node['state'] = 'historical';
-        }
-      }
-      for (final child in node.values) {
-        _historicReceipts(child);
-      }
-    } else if (node is List) {
-      for (final child in node) {
-        _historicReceipts(child);
-      }
-    }
-  }
-
-  // Existing records win conflicts; missing imported entries are unioned, never
-  // used to erase a local unknown operation or confirmed receipt.
+  // Existing records win conflicts; missing imported entries are unioned.
   static Object? _mergeArchive(Object? incoming, Object? existing) {
     AppLog.instance.trace(
       "lib/services/account_service.dart::AccountService._mergeArchive",
@@ -952,9 +871,7 @@ class AccountService {
         AppLog.instance.trace(
           "lib/services/account_service.dart::AccountService._mergeArchive.key",
         );
-        return item is Map && item['operationId'] is String
-            ? 'operation:${item['operationId']}'
-            : jsonEncode(item);
+        return jsonEncode(item);
       }
 
       final result = {for (final item in incoming) key(item): item};
@@ -1048,7 +965,6 @@ class AccountService {
             );
 
             final accounts = state['accounts'] as Map;
-            _assertSettled({identity: accounts[identity]});
             final account = accounts[identity] as Map;
             final oldRef = account.remove('credentialRef') as String;
             account['archived'] = true;
@@ -1141,153 +1057,20 @@ class AccountService {
     }
   }
 
-  Future<void> _prepareChange({
-    String? identity,
-    bool preserveUsage = false,
-  }) async {
+  Future<void> _prepareChange({String? identity}) async {
     AppLog.instance.trace(
       "lib/services/account_service.dart::AccountService._prepareChange",
     );
 
-    if (identity != null && prepareAccountChange != null) {
-      final account = (storage.state['accounts'] as Map)[identity];
-      if (!preserveUsage &&
-          _containsUnknown(account, includeSubmitting: false)) {
-        throw _unsettledError;
-      }
-      _admissionPaused = true;
-      await prepareAccountChange!(identity, preserveUsage: preserveUsage);
-      if (!preserveUsage) {
-        _assertSettled({
-          identity: (storage.state['accounts'] as Map)[identity],
-        });
-      }
-      return;
-    }
-    if (preserveUsage) {
-      if (quiesceForRestore == null) {
-        throw const AccountException('integration_required', '请先连接听时保存服务');
-      }
-      _admissionPaused = true;
-      await quiesceForRestore!();
-      return;
-    }
-    if (quiesce == null || settle == null) {
-      throw const AccountException('integration_required', '请先连接任务暂停及听时结算服务');
-    }
-    // Reject known uncertainty before stopping the player's source. Reports
-    // still in flight and plain listening debt must finish through settlement.
-    if (_containsUnknown(storage.state['accounts'], includeSubmitting: false))
-      throw _unsettledError;
     _admissionPaused = true;
+    if (identity != null && prepareAccountChange != null) {
+      await prepareAccountChange!(identity);
+      return;
+    }
+    if (quiesce == null) {
+      throw const AccountException('integration_required', '请先连接任务暂停服务');
+    }
     await quiesce!();
-    await settle!();
-    _assertSettled(storage.state['accounts'] as Map);
-  }
-
-  static const _unsettledError = AccountException(
-    'unsettled',
-    '听时暂时无法确认，请稍后重试',
-  );
-
-  static void _assertSettled(Map accounts) {
-    AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._assertSettled",
-    );
-
-    for (final account in accounts.values) {
-      if (_unsettled(account)) {
-        throw _unsettledError;
-      }
-    }
-  }
-
-  static bool _containsUnknown(Object? node, {bool includeSubmitting = true}) {
-    AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._containsUnknown",
-    );
-
-    if (node is Map) {
-      final pending = node['usage_pending'];
-      return (node['usage_uncertain'] == true &&
-              (includeSubmitting ||
-                  pending is! Map ||
-                  pending['state'] != 'submitting')) ||
-          node['uncertain'] == true ||
-          node['state'] == 'uncertain' ||
-          (includeSubmitting &&
-              (node['state'] == 'submitting' || pending is Map)) ||
-          node.values.any((value) {
-            AppLog.instance.trace(
-              "lib/services/account_service.dart::AccountService._containsUnknown.closure#1",
-            );
-            return _containsUnknown(
-              value,
-              includeSubmitting: includeSubmitting,
-            );
-          });
-    }
-    return node is List &&
-        node.any((value) {
-          AppLog.instance.trace(
-            "lib/services/account_service.dart::AccountService._containsUnknown.closure#2",
-          );
-          return _containsUnknown(value, includeSubmitting: includeSubmitting);
-        });
-  }
-
-  // Accept the original online ledger fields and the download receipt states.
-  static bool _unsettled(Object? node) {
-    AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._unsettled",
-    );
-
-    if (node is Map) {
-      if (node['usage_uncertain'] == true ||
-          node['uncertain'] == true ||
-          node['state'] == 'uncertain' ||
-          node['state'] == 'submitting' ||
-          node['usage_pending'] is Map)
-        return true;
-      for (final key in [
-        'usage_seconds',
-        'pendingSeconds',
-        'unreportedSeconds',
-      ]) {
-        final debt = node[key];
-        if (debt != null &&
-            (debt is! num || !debt.isFinite || debt < 0 || debt >= 1))
-          return true;
-      }
-      return node.values.any(_unsettled);
-    }
-    return node is List && node.any(_unsettled);
-  }
-
-  static bool _containsSubmitting(Object? node) {
-    AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._containsSubmitting",
-    );
-    return node is Map
-        ? node['state'] == 'submitting' || node.values.any(_containsSubmitting)
-        : node is List && node.any(_containsSubmitting);
-  }
-
-  static void _recoverSubmitting(Object? node) {
-    AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._recoverSubmitting",
-    );
-
-    if (node is Map) {
-      if (node['state'] == 'submitting') node['state'] = 'uncertain';
-      for (final item in node.values) {
-        _recoverSubmitting(item);
-      }
-    } else if (node is List) {
-      for (final item in node) {
-        _recoverSubmitting(item);
-      }
-    }
   }
 
   void _scheduleCleanup(Map<String, dynamic> state, String key) {
@@ -1373,8 +1156,6 @@ class AccountService {
           'not_loaded',
           'credential_mismatch',
           'archive_invalid',
-          'quota_invalid',
-          'unsettled',
         }.contains(error.code))
       return;
     if (error is StorageException &&
@@ -1405,10 +1186,6 @@ class AccountService {
           'missing_account',
           'account_mismatch',
           'task_mismatch',
-          'confirmation_required',
-          'confirmation_changed',
-          'insufficient_quota',
-          'usage_uncertain',
         }.contains(error.code))
       return;
     if (!AppLog.instance.errorWasRecorded(error)) {
