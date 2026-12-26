@@ -39,7 +39,7 @@ jobs:
           java-version: '25'
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.9'
+          flutter-version: '3.50.4'
           channel: stable
           cache: true
       - name: Check build version
@@ -81,7 +81,7 @@ jobs:
           java-version: '25'
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.9'
+          flutter-version: '3.50.4'
           channel: stable
           cache: true
       - name: Require release configuration
@@ -197,7 +197,7 @@ jobs:
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.9'
+          flutter-version: '3.50.4'
           channel: stable
           cache: true
       - name: Set build version from tag
