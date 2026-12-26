@@ -114,7 +114,13 @@ class ConfigArchive {
     AppLog.instance.trace(
       "lib/storage/config_archive.dart::ConfigArchive._origin.get",
     );
-    return sha256.convert(utf8.encode(storage.directory)).toString();
+    return sha256
+        .convert(
+          utf8.encode(
+            storage.state['profileId'] as String? ?? storage.directory,
+          ),
+        )
+        .toString();
   }
 
   Future<List<int>> export({
@@ -165,12 +171,17 @@ class ConfigArchive {
         Map<String, dynamic>? pair;
         final ref = record['credentialRef'];
         if (ref is String) {
+          if (!identical(storage, accounts.storage) ||
+              !accounts.ownsCredentialRef(ref, entry.key as String)) {
+            throw const ConfigArchiveException('安全凭据缺失，未导出备份');
+          }
           final encoded = await secrets.read(ref);
           checkCancelled();
           if (encoded == null)
             throw const ConfigArchiveException('安全凭据缺失，未导出备份');
           final credentials = Credentials.parse(encoded);
-          if (credentials.identity != entry.key) {
+          if (credentials.identity != entry.key ||
+              credentials.uid != record['uid']) {
             throw const ConfigArchiveException('账号资料不一致，未导出备份');
           }
           pair = credentials.toJson();
@@ -337,13 +348,20 @@ class ConfigArchive {
 
     await roots(payload);
     checkCancelled();
-    final sameOrigin = payload['meta.json']['origin'] == _origin;
+    // The persisted legacy origin keeps archives from before UUID migration
+    // usable after a move. An archive never supplies the destination's UUID.
+    final origin = payload['meta.json']['origin'];
+    final sameOrigin =
+        origin == _origin || origin == storage.state['legacyArchiveOrigin'];
     final summary = <String>[
       if (payload.containsKey('setting.json')) '替换应用设置',
       if (payload.containsKey('library.json')) '替换本地书签',
       if (account != null)
         '合并 ${(account['accounts'] as List).length} 个账号及账本，未完成任务保持暂停',
-      if (account?['downloads'] != null && sameOrigin) '保留本机仍存在的已完成音频关联',
+      if (sameOrigin &&
+          (account?['downloads'] != null ||
+              (payload['library.json'] as Map?)?['downloads'] != null))
+        '保留本机仍存在的已完成音频关联',
       if (account != null) '现有未确认扣时和已确认收据不会删除',
       if (account?['downloads'] != null ||
           (payload['library.json'] as Map?)?['downloads'] != null)
@@ -413,7 +431,10 @@ class ConfigArchive {
     final downloads = downloadData?['downloads'] as List?;
     for (final task in downloads ?? const []) {
       final originalState = (task as Map)['state'];
-      if (originalState == 'cancelled') continue;
+      // Only a verified local association can supply finalPath. Without one,
+      // DownloadService.load marks completed output missing, never resumable.
+      if (originalState == 'completed' || originalState == 'cancelled')
+        continue;
       final wasProcessing = originalState == 'processing';
       task['state'] = 'paused';
       task['userConfirmed'] = false;

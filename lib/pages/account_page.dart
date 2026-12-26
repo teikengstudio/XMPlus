@@ -675,7 +675,10 @@ class _AccountPageState extends State<AccountPage> {
                     child: SizedBox.square(
                       dimension: 40,
                       child: avatar == null
-                          ? const AppIcon(Icons.account_circle_outlined, size: 40)
+                          ? const AppIcon(
+                              Icons.account_circle_outlined,
+                              size: 40,
+                            )
                           : Image(
                               image: LoggedNetworkImage(avatar.toString()),
                               fit: BoxFit.cover,
@@ -726,7 +729,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#2",
                             );
-                            _openImport(recoveryIdentity: identity);
+                            unawaited(_openImport(recoveryIdentity: identity));
                           },
                     icon: const AppIcon(Icons.key),
                     label: const Text('恢复此账号登录'),
@@ -738,7 +741,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#3",
                             );
-                            _remove(identity, uid);
+                            unawaited(_remove(identity, uid));
                           },
                     child: const Text('移除'),
                   ),
@@ -772,7 +775,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#4",
                             );
-                            _openImport(recoveryIdentity: identity);
+                            unawaited(_openImport(recoveryIdentity: identity));
                           },
                     icon: const AppIcon(Icons.key),
                     label: const Text('更新登录'),
@@ -785,12 +788,14 @@ class _AccountPageState extends State<AccountPage> {
                               AppLog.instance.trace(
                                 "lib/pages/account_page.dart::_AccountPageState._account.closure#5",
                               );
-                              _run(() {
-                                AppLog.instance.trace(
-                                  "lib/pages/account_page.dart::_AccountPageState._account.closure#5.closure#1",
-                                );
-                                return widget.accounts.setPrimary(identity);
-                              });
+                              unawaited(
+                                _run(() {
+                                  AppLog.instance.trace(
+                                    "lib/pages/account_page.dart::_AccountPageState._account.closure#5.closure#1",
+                                  );
+                                  return widget.accounts.setPrimary(identity);
+                                }),
+                              );
                             },
                       child: Text(primary ? '切回主账号' : '设为主账号'),
                     ),
@@ -801,7 +806,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#6",
                             );
-                            _quota(identity);
+                            unawaited(_quota(identity));
                           },
                     child: const Text('查询听时'),
                   ),
@@ -812,7 +817,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#7",
                             );
-                            _claim(identity, uid);
+                            unawaited(_claim(identity, uid));
                           },
                     child: const Text('领取一次'),
                   ),
@@ -824,7 +829,7 @@ class _AccountPageState extends State<AccountPage> {
                               AppLog.instance.trace(
                                 "lib/pages/account_page.dart::_AccountPageState._account.closure#8",
                               );
-                              _resumeRewards(identity, uid);
+                              unawaited(_resumeRewards(identity, uid));
                             },
                       child: const Text('核对后恢复自动领取'),
                     ),
@@ -835,7 +840,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#9",
                             );
-                            _remove(identity, uid);
+                            unawaited(_remove(identity, uid));
                           },
                     child: const Text('移除'),
                   ),
@@ -1258,13 +1263,10 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
             !mounted ||
             _cancelled)
           return;
-        // Keep the current code usable until the replacement send is confirmed.
-        _login.clear();
-        _challenge = null;
-        _code.clear();
         final response = await _login.sendSms(mobile, geetest);
         if (!mounted || _cancelled) return;
         _challenge = response['challenge_id'] as String;
+        _code.clear();
         _expiresAt = _watch.elapsed + const Duration(seconds: 600);
       } catch (error, stack) {
         _recordAccountError(error, stack);
@@ -1274,6 +1276,10 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
               "lib/pages/account_page.dart::_SmsLoginDialogState._send.closure#1.closure#3",
             );
             _error = _accountError(error);
+            if (_challenge != null && !_login.isChallengeActive(_challenge!)) {
+              _challenge = null;
+              _code.clear();
+            }
           });
       } finally {
         if (mounted)
@@ -1339,11 +1345,7 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
             _switchBlocked =
                 error is AccountException && error.code == 'unsettled' ||
                 error is XmlyException && error.code == 'usage_uncertain';
-            if (error is XmlyException &&
-                [
-                  'challenge_invalid',
-                  'challenge_expired',
-                ].contains(error.code)) {
+            if (_challenge != null && !_login.isChallengeActive(_challenge!)) {
               _challenge = null;
               _code.clear();
             }

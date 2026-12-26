@@ -676,7 +676,7 @@ class XmlyComments {
           }
         }
         reason = 'row_uid_invalid';
-        final uid = row['uid'] == null ? '' : xmlyIdentifier('${row['uid']}');
+        final uid = _reviewUid(row['uid']);
         final author = _text(row['nickname']);
         reason = 'row_created_at_invalid';
         final createdAt = _createdAt(row[replies ? 'createAt' : 'createdAt']);

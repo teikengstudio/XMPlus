@@ -115,7 +115,6 @@ class UsageLedger {
   }
 
   static const maxSeconds = 2147483647;
-  static const reportFactor = 1.0;
   final AppStorage storage;
   final XmlyClient Function(String identity) clientFor;
   final Duration Function() _monotonic;
@@ -379,7 +378,7 @@ class UsageLedger {
 
   static const _uncertain = XmlyException(
     'usage_uncertain',
-    '听时暂时无法确认，正在自动核对，请稍后再试',
+    '听时暂时无法确认，记录已保留，请勿重复扣时',
   );
 
   /// Local recovery only; operation entry points refresh quota without replaying.
@@ -607,8 +606,9 @@ class UsageLedger {
 
       _validSpeed(speed);
       final normalized = 'xmly:${xmlyIdentifier(trackId)}';
-      await _stopWatch();
-      if (!requiresReward || prepaid || identity == 'anonymous') return;
+      final metered = requiresReward && !prepaid && identity != 'anonymous';
+      await _stopWatch(settle: metered);
+      if (!metered) return;
       await _lock(identity).synchronized(() async {
         AppLog.instance.trace(
           "lib/services/usage_ledger.dart::UsageLedger.startWatch.closure#1.closure#1",
@@ -738,7 +738,7 @@ class UsageLedger {
     final elapsed = now > watch.sampledAt
         ? (now - watch.sampledAt).inMicroseconds / 1000000
         : 0.0;
-    watch.unsaved += watch.playing ? elapsed * watch.speed * reportFactor : 0;
+    watch.unsaved += watch.playing ? elapsed * watch.speed : 0;
     watch.sampledAt = now;
   }
 
@@ -795,6 +795,8 @@ class UsageLedger {
 
       final watch = _watch;
       if (watch == null) return;
+      _captureElapsed(watch);
+      watch.playing = false;
       await _lock(watch.identity).synchronized(() async {
         AppLog.instance.trace(
           "lib/services/usage_ledger.dart::UsageLedger.captureForRestore.closure#1.closure#1",
@@ -802,7 +804,6 @@ class UsageLedger {
 
         // Keep the watch and unsaved sample reachable if persistence fails.
         await _sample(watch.identity);
-        watch.playing = false;
         _watch = null;
       });
     });
@@ -928,18 +929,21 @@ class UsageLedger {
     return _watchChanges.synchronized(_stopWatch);
   }
 
-  Future<void> _stopWatch() async {
+  Future<void> _stopWatch({bool settle = true}) async {
     AppLog.instance.trace(
       "lib/services/usage_ledger.dart::UsageLedger._stopWatch",
     );
 
     final watch = _watch;
     if (watch == null) return;
-    await _lock(watch.identity).synchronized(() {
+    _captureElapsed(watch);
+    watch.playing = false;
+    await _lock(watch.identity).synchronized(() async {
       AppLog.instance.trace(
         "lib/services/usage_ledger.dart::UsageLedger._stopWatch.closure#1",
       );
-      return _settleOrDefer(watch.identity);
+      await _sample(watch.identity);
+      if (settle) await _settleOrDefer(watch.identity);
     });
     _watch = null;
   }
@@ -1114,7 +1118,7 @@ class UsageLedger {
     });
   }
 
-  /// Adopt the server balance, not a locally inferred per-report outcome.
+  /// A balance query cannot prove whether an unacknowledged report was applied.
   Future<Quota> _refreshPending(String identity) async {
     AppLog.instance.trace(
       "lib/services/usage_ledger.dart::UsageLedger._refreshPending",
@@ -1132,7 +1136,6 @@ class UsageLedger {
             (pending['seconds'] as int) > debt(identity))) {
       throw const XmlyException('invalid_ledger', '待核对扣时记录无效，请保留资料');
     }
-    final entries = receipts(identity);
     final client = clientFor(identity);
     if (client.identity != identity) {
       throw const XmlyException('account_mismatch', '请求账号已改变，请重新操作');
@@ -1142,36 +1145,9 @@ class UsageLedger {
         client.identity != identity) {
       throw const XmlyException('account_mismatch', '请求账号已改变，请重新操作');
     }
-    if (pending is Map) {
-      await _finish(
-        identity,
-        {
-          ...Map<String, dynamic>.from(pending),
-          'balanceAfter': quota.remainingSeconds,
-        },
-        online: true,
-        state: DebitState.confirmed,
-      );
-    }
-    for (final receipt in entries) {
-      if (receipt.state != DebitState.submitting &&
-          receipt.state != DebitState.uncertain)
-        continue;
-      await _finish(
-        identity,
-        {...receipt.toJson(), 'balanceAfter': quota.remainingSeconds},
-        online: false,
-        state: DebitState.confirmed,
-      );
-    }
-    if (pending == null && _ledger(identity)['usage_uncertain'] == true) {
-      await _write(identity, (ledger) {
-        AppLog.instance.trace(
-          "lib/services/usage_ledger.dart::UsageLedger._refreshPending.closure#1",
-        );
-        ledger['usage_uncertain'] = false;
-      });
-    }
+    // Never replay the POST or erase its journal on the strength of a balance.
+    // Other devices and rewards can change it independently of this operation.
+    if (isBlocked(identity)) throw _uncertain;
     return quota;
   }
 }

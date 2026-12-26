@@ -116,7 +116,7 @@ class _HomePageState extends State<HomePage> {
     super.initState();
     _identity = widget.runtime.client.cacheIdentity;
     widget.runtime.addListener(_accountChanged);
-    _loadChannels(reset: true);
+    unawaited(_loadChannels(reset: true));
   }
 
   @override
@@ -130,7 +130,7 @@ class _HomePageState extends State<HomePage> {
       oldWidget.runtime.removeListener(_accountChanged);
       widget.runtime.addListener(_accountChanged);
       _identity = widget.runtime.client.cacheIdentity;
-      _loadChannels(reset: true);
+      unawaited(_loadChannels(reset: true));
     }
   }
 
@@ -142,7 +142,7 @@ class _HomePageState extends State<HomePage> {
     final identity = widget.runtime.client.cacheIdentity;
     if (identity == _identity) return;
     _identity = identity;
-    _loadChannels(reset: true);
+    unawaited(_loadChannels(reset: true));
   }
 
   bool _current(int generation, String identity) {
@@ -583,7 +583,7 @@ class _HomePageState extends State<HomePage> {
                                             "lib/pages/home_page.dart::_HomePageState._recommendations.closure#1.closure#1",
                                           );
                                           if (channel.pageId != _pageId) {
-                                            _loadHome(channel.pageId);
+                                            unawaited(_loadHome(channel.pageId));
                                           }
                                         },
                                       ),
@@ -634,10 +634,10 @@ class _HomePageState extends State<HomePage> {
                                                     );
                                                     if (tabsCurrent &&
                                                         tab.tabId != _tabId) {
-                                                      _loadHome(
+                                                      unawaited(_loadHome(
                                                         _pageId!,
                                                         tabId: tab.tabId,
-                                                      );
+                                                      ));
                                                     }
                                                   },
                                                 ),
@@ -710,7 +710,7 @@ class _HomePageState extends State<HomePage> {
                           AppLog.instance.trace(
                             "lib/pages/home_page.dart::_HomePageState._recommendations.closure#1.closure#5",
                           );
-                          _loadHome(_pageId!, tabId: _tabId);
+                          unawaited(_loadHome(_pageId!, tabId: _tabId));
                         },
                 ),
               ),
@@ -1099,7 +1099,7 @@ class _HomeContinueListeningState extends State<_HomeContinueListening> {
                           AppLog.instance.trace(
                             'lib/pages/home_page.dart::_HomeContinueListeningState.build.closure#1.closure#1',
                           );
-                          _continue(record);
+                          unawaited(_continue(record));
                         },
                   child: Text(_busy ? '准备中' : '继续'),
                 ),

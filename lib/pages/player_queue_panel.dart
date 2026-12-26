@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -386,14 +387,14 @@ class _PlayerQueuePanelState extends State<PlayerQueuePanel> {
                                             AppLog.instance.trace(
                                               "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#3",
                                             );
-                                            _run(() {
+                                            unawaited(_run(() {
                                               AppLog.instance.trace(
                                                 "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#3.closure#1",
                                               );
                                               return player.refreshAlbumTail(
                                                 player.sourceAlbumId,
                                               );
-                                            });
+                                            }));
                                           },
                                     child: const Text('检查专辑更新'),
                                   ),
@@ -435,12 +436,12 @@ class _PlayerQueuePanelState extends State<PlayerQueuePanel> {
                                   "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#4",
                                 );
 
-                                _run(() {
+                                unawaited(_run(() {
                                   AppLog.instance.trace(
                                     "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#4.closure#1",
                                   );
                                   return player.moveQueueItem(from, to);
-                                });
+                                }));
                               },
                               itemBuilder: (context, index) {
                                 AppLog.instance.trace(
@@ -502,12 +503,12 @@ class _PlayerQueuePanelState extends State<PlayerQueuePanel> {
                                           AppLog.instance.trace(
                                             "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#5.closure#1",
                                           );
-                                          _run(() {
+                                          unawaited(_run(() {
                                             AppLog.instance.trace(
                                               "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#5.closure#1.closure#1",
                                             );
                                             return player.playQueueItem(index);
-                                          });
+                                          }));
                                         },
                                   trailing: Row(
                                     mainAxisSize: MainAxisSize.min,
@@ -522,12 +523,12 @@ class _PlayerQueuePanelState extends State<PlayerQueuePanel> {
                                                 AppLog.instance.trace(
                                                   "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#5.closure#2",
                                                 );
-                                                _run(() {
+                                                unawaited(_run(() {
                                                   AppLog.instance.trace(
                                                     "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#5.closure#2.closure#1",
                                                   );
                                                   return player.playNext(track);
-                                                });
+                                                }));
                                               },
                                       ),
                                       IconButton(
@@ -539,14 +540,14 @@ class _PlayerQueuePanelState extends State<PlayerQueuePanel> {
                                                 AppLog.instance.trace(
                                                   "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#5.closure#3",
                                                 );
-                                                _run(() {
+                                                unawaited(_run(() {
                                                   AppLog.instance.trace(
                                                     "lib/pages/player_queue_panel.dart::_PlayerQueuePanelState.build.closure#1.closure#1.closure#5.closure#3.closure#1",
                                                   );
                                                   return player.removeQueueItem(
                                                     index,
                                                   );
-                                                });
+                                                }));
                                               },
                                       ),
                                     ],

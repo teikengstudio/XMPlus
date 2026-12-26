@@ -35,6 +35,7 @@ class AccountService {
     this.quiesce,
     this.quiesceForRestore,
     this.settle,
+    this.prepareAccountChange,
     XmlyClient Function(Credentials credentials)? clientFactory,
   }) : _clientFactory = clientFactory ?? _defaultClient {
     AppLog.instance.trace(
@@ -64,20 +65,24 @@ class AccountService {
 
   /// Settle actual old-account usage; must throw if settlement is incomplete.
   final Future<void> Function()? settle;
+
+  /// Pause only this account's live users; capture or settle its usage.
+  final Future<void> Function(String identity, {required bool preserveUsage})?
+  prepareAccountChange;
   final Lock _accounts = Lock();
   final Map<String, XmlyClient> _clients = {};
-  final Map<String, XmlyClient> _settlementClients = {};
   final Set<String> _missingCredentials = {};
   bool _loaded = false;
   bool _closed = false;
   bool _admissionPaused = false;
 
-  String get _prefix {
-    AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._prefix.get",
-    );
-    return 'xmly.${sha256.convert(utf8.encode(storage.directory))}.';
-  }
+  late final String _legacyPrefix =
+      'xmly.${sha256.convert(utf8.encode(storage.directory))}.';
+  late final String _prefix =
+      'xmly.${sha256.convert(utf8.encode(storage.state['profileId'] as String))}.';
+  static final _credentialRef = RegExp(
+    r'^xmly\.[0-9a-f]{64}\.([0-9a-f]{64})\.[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$',
+  );
 
   String get _urlCacheDirectory {
     AppLog.instance.trace(
@@ -134,7 +139,7 @@ class AccountService {
     );
 
     _ensureLoaded();
-    final client = _settlementClients[identity] ?? _clients[identity];
+    final client = _clients[identity];
     if (client == null && _missingCredentials.contains(identity)) {
       throw const AccountException('credential_missing', '安全凭据缺失，请重新导入原账号');
     }
@@ -196,7 +201,9 @@ class AccountService {
         final restored = <String, XmlyClient>{};
         final referenced = <String>{};
         final missing = <String>{};
+        final legacyRefs = <String, String>{};
         try {
+          await _initializeProfileIdentity();
           final accounts = storage.state['accounts'] as Map;
           for (final entry in accounts.entries) {
             if (entry.key is! String || entry.value is! Map) {
@@ -205,10 +212,18 @@ class AccountService {
             final account = entry.value as Map;
             final ref = account['credentialRef'];
             if (ref == null) continue; // Retained nonsecret billing history.
-            if (ref is! String || !_validRef(ref, entry.key as String)) {
+            if (ref is! String ||
+                _credentialRef.firstMatch(ref)?.group(1) != entry.key) {
               throw const AccountException('corrupt', '账号凭据引用无效，请恢复备份');
             }
             referenced.add(entry.key as String);
+            // A foreign reference is not permission to read another profile.
+            // Legacy profiles moved before migration remain recoverable by
+            // importing their own credentials or a credential-bearing archive.
+            if (!_ownsNamespace(ref)) {
+              missing.add(entry.key as String);
+              continue;
+            }
             final String? secret;
             try {
               secret = await secrets.read(ref);
@@ -264,6 +279,9 @@ class AccountService {
                 '安全凭据与账号资料不一致',
               );
             }
+            if (!ref.startsWith(_prefix)) {
+              legacyRefs[entry.key as String] = ref;
+            }
             restored[entry.key as String] = _clientFactory(credentials)
               ..attachUrlCache(_urlCacheDirectory);
           }
@@ -277,13 +295,15 @@ class AccountService {
                       storage.state['activeAccountId'] != null))) {
             throw const AccountException('corrupt', '主账号资料无效，请恢复备份');
           }
+          await _migrateLegacyCredentials(restored, legacyRefs);
           // A process cannot prove a POST completed across a crash.
-          if (_containsSubmitting(accounts)) {
+          final recover = _containsSubmitting(accounts);
+          if (recover) {
             await storage.transaction((state) {
               AppLog.instance.trace(
                 "lib/services/account_service.dart::AccountService.load.closure#1.closure#1.closure#1",
               );
-              _recoverSubmitting(state['accounts']);
+              if (recover) _recoverSubmitting(state['accounts']);
             });
           }
           _clients.addAll(restored);
@@ -332,6 +352,83 @@ class AccountService {
           rethrow;
         }
       });
+    });
+  }
+
+  Future<void> _initializeProfileIdentity() async {
+    AppLog.instance.trace(
+      "lib/services/account_service.dart::AccountService._initializeProfileIdentity",
+    );
+    final profileId = storage.state['profileId'];
+    if (profileId != null) {
+      if (profileId is! String ||
+          !RegExp(r'^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$')
+              .hasMatch(profileId)) {
+        throw const AccountException('corrupt', '资料标识无效，请恢复备份');
+      }
+      return;
+    }
+    // Persist before staging any secure key: a crash must retain its namespace.
+    await storage.transaction((state) {
+      AppLog.instance.trace(
+        "lib/services/account_service.dart::AccountService._initializeProfileIdentity.closure#1",
+      );
+      state['profileId'] = const Uuid().v4();
+      state['legacyArchiveOrigin'] = sha256
+          .convert(utf8.encode(storage.directory))
+          .toString();
+    });
+  }
+
+  bool _ownsNamespace(String ref) {
+    AppLog.instance.trace(
+      "lib/services/account_service.dart::AccountService._ownsNamespace",
+    );
+    return ref.startsWith(_legacyPrefix) ||
+        (storage.state['profileId'] is String && ref.startsWith(_prefix));
+  }
+
+  Future<void> _migrateLegacyCredentials(
+    Map<String, XmlyClient> clients,
+    Map<String, String> legacyRefs,
+  ) async {
+    AppLog.instance.trace(
+      "lib/services/account_service.dart::AccountService._migrateLegacyCredentials",
+    );
+    if (legacyRefs.isEmpty) return;
+    final refs = <String, String>{
+      for (final identity in legacyRefs.keys)
+        identity: '$_prefix$identity.${const Uuid().v4()}',
+    };
+    await storage.transaction((state) {
+      AppLog.instance.trace(
+        "lib/services/account_service.dart::AccountService._migrateLegacyCredentials.closure#1",
+      );
+      for (final ref in refs.values) {
+        _scheduleCleanup(state, ref);
+      }
+    });
+    for (final entry in refs.entries) {
+      final encoded = jsonEncode(clients[entry.key]!.credentials!.toJson());
+      await secrets.write(entry.value, encoded);
+      if (await secrets.read(entry.value) != encoded) {
+        throw const AccountException(
+          'credential_write_failed',
+          '安全凭据未能保存，原资料已保留',
+        );
+      }
+    }
+    await storage.transaction((state) {
+      AppLog.instance.trace(
+        "lib/services/account_service.dart::AccountService._migrateLegacyCredentials.closure#2",
+      );
+      final accounts = state['accounts'] as Map;
+      final cleanup = state['credentialCleanup'] as List;
+      for (final entry in refs.entries) {
+        (accounts[entry.key] as Map)['credentialRef'] = entry.value;
+        cleanup.remove(entry.value);
+        _scheduleCleanup(state, legacyRefs[entry.key]!);
+      }
     });
   }
 
@@ -394,15 +491,8 @@ class AccountService {
           if (quota.remainingSeconds < 0) {
             throw const AccountException('quota_invalid', '无法核验账号可用听时');
           }
-          if ((storage.state['accounts'] as Map).containsKey(identity)) {
-            // New admissions remain locked; only existing same-identity usage
-            // can use the verified token revision while the old token expires.
-            _settlementClients[identity] = candidate;
-          }
           if (_clients.containsKey(identity)) {
-            // Replacing credentials releases live users of the old client.
-            // A new default account leaves existing playback on its source.
-            await _prepareChange(preserveUsage: true);
+            await _prepareChange(identity: identity, preserveUsage: true);
           }
           final previous = (storage.state['accounts'] as Map)[identity] as Map?;
           final oldRef = previous?['credentialRef'] as String?;
@@ -478,7 +568,7 @@ class AccountService {
             if (oldRef != null) _scheduleCleanup(state, oldRef);
           });
           committed = true;
-          await _replaceClient(candidate);
+          await _publishClients({identity: candidate});
           AppLog.instance.write(
             AppLogLevel.info,
             'account',
@@ -494,7 +584,6 @@ class AccountService {
           _recordFailure('Committing account failed', error, stack);
           rethrow;
         } finally {
-          _settlementClients.remove(identity);
           if (!committed) {
             try {
               candidate.close();
@@ -596,10 +685,6 @@ class AccountService {
             );
           }
           _admissionPaused = true;
-          for (final entry in candidates.entries) {
-            if (_clients.containsKey(entry.key))
-              _settlementClients[entry.key] = entry.value;
-          }
           if (quiesceForRestore != null) {
             await quiesceForRestore!();
           } else {
@@ -676,7 +761,7 @@ class AccountService {
               );
               final incoming = Map<String, dynamic>.from(
                 imported['record'] as Map,
-              );
+              )..remove('credentialRef');
               _recoverSubmitting(incoming);
               if (!sameOrigin) _historicReceipts(incoming);
               final merged =
@@ -735,9 +820,7 @@ class AccountService {
             }
           });
           committed = true;
-          for (final candidate in candidates.values) {
-            await _replaceClient(candidate);
-          }
+          await _publishClients(candidates);
           AppLog.instance.write(
             AppLogLevel.info,
             'account',
@@ -751,9 +834,6 @@ class AccountService {
           _recordFailure('Restoring archive accounts failed', error, stack);
           rethrow;
         } finally {
-          for (final identity in candidates.keys) {
-            _settlementClients.remove(identity);
-          }
           if (!committed) {
             for (final candidate in candidates.values) {
               try {
@@ -961,14 +1041,14 @@ class AccountService {
         _ensureLoaded();
         if (!_missingCredentials.contains(identity)) clientFor(identity);
         try {
-          await _prepareChange();
+          await _prepareChange(identity: identity);
           await storage.transaction((state) {
             AppLog.instance.trace(
               "lib/services/account_service.dart::AccountService.remove.closure#1.closure#1.closure#1",
             );
 
             final accounts = state['accounts'] as Map;
-            _assertSettled(accounts);
+            _assertSettled({identity: accounts[identity]});
             final account = accounts[identity] as Map;
             final oldRef = account.remove('credentialRef') as String;
             account['archived'] = true;
@@ -994,19 +1074,16 @@ class AccountService {
               state['activeAccountId'] = state['primaryAccountId'];
             }
           });
+          final removed = _clients.remove(identity);
+          _missingCredentials.remove(identity);
+          if (removed != null) await _retireClient(removed);
+          await _cleanupSecrets();
           AppLog.instance.write(
             AppLogLevel.info,
             'account',
             'Account logged out',
             data: {'identity': identity, 'primaryIdentity': primaryAccountId},
           );
-          final removed = _clients.remove(identity);
-          _missingCredentials.remove(identity);
-          if (removed != null) {
-            removed.close();
-            await removed.clearUrlCache();
-          }
-          await _cleanupSecrets();
         } catch (error, stack) {
           _recordFailure('Removing account failed', error, stack);
           rethrow;
@@ -1017,32 +1094,76 @@ class AccountService {
     });
   }
 
-  Future<void> _replaceClient(XmlyClient candidate) async {
+  Future<void> _publishClients(Map<String, XmlyClient> candidates) async {
     AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._replaceClient",
+      "lib/services/account_service.dart::AccountService._publishClients",
     );
 
-    final old = _clients[candidate.identity];
-    if (old != null) {
+    // Publish the entire committed batch before doing any fallible teardown.
+    final previous = <String, XmlyClient>{};
+    for (final entry in candidates.entries) {
+      final old = _clients[entry.key];
+      if (old != null) previous[entry.key] = old;
+      _clients[entry.key] = entry.value;
+      _missingCredentials.remove(entry.key);
+    }
+    for (final entry in candidates.entries) {
+      final old = previous[entry.key];
+      if (old != null) await _retireClient(old, entry.value);
+      try {
+        entry.value.attachUrlCache(_urlCacheDirectory);
+      } catch (error, stack) {
+        _recordFailure('Attaching account URL cache failed', error, stack);
+      }
+    }
+  }
+
+  Future<void> _retireClient(XmlyClient old, [XmlyClient? replacement]) async {
+    AppLog.instance.trace(
+      "lib/services/account_service.dart::AccountService._retireClient",
+    );
+    try {
       old.close();
-      if (old.cacheIdentity != candidate.cacheIdentity) {
+    } catch (error, stack) {
+      _recordFailure('Closing replaced account failed', error, stack);
+    }
+    try {
+      if (replacement == null ||
+          old.cacheIdentity != replacement.cacheIdentity) {
         await old.clearUrlCache();
       } else {
         // One namespace, one writer: finish the old queue before loading it in
         // the newly committed client, including a same-token re-import.
         await old.flushUrlCache();
       }
+    } catch (error, stack) {
+      _recordFailure('Draining account URL cache failed', error, stack);
     }
-    candidate.attachUrlCache(_urlCacheDirectory);
-    _clients[candidate.identity] = candidate;
-    _missingCredentials.remove(candidate.identity);
   }
 
-  Future<void> _prepareChange({bool preserveUsage = false}) async {
+  Future<void> _prepareChange({
+    String? identity,
+    bool preserveUsage = false,
+  }) async {
     AppLog.instance.trace(
       "lib/services/account_service.dart::AccountService._prepareChange",
     );
 
+    if (identity != null && prepareAccountChange != null) {
+      final account = (storage.state['accounts'] as Map)[identity];
+      if (!preserveUsage &&
+          _containsUnknown(account, includeSubmitting: false)) {
+        throw _unsettledError;
+      }
+      _admissionPaused = true;
+      await prepareAccountChange!(identity, preserveUsage: preserveUsage);
+      if (!preserveUsage) {
+        _assertSettled({
+          identity: (storage.state['accounts'] as Map)[identity],
+        });
+      }
+      return;
+    }
     if (preserveUsage) {
       if (quiesceForRestore == null) {
         throw const AccountException('integration_required', '请先连接听时保存服务');
@@ -1169,11 +1290,12 @@ class AccountService {
     }
   }
 
-  static void _scheduleCleanup(Map<String, dynamic> state, String key) {
+  void _scheduleCleanup(Map<String, dynamic> state, String key) {
     AppLog.instance.trace(
       "lib/services/account_service.dart::AccountService._scheduleCleanup",
     );
 
+    if (!_ownsNamespace(key)) return;
     final pending = state.putIfAbsent('credentialCleanup', () {
       AppLog.instance.trace(
         "lib/services/account_service.dart::AccountService._scheduleCleanup.closure#1",
@@ -1183,13 +1305,12 @@ class AccountService {
     if (!pending.contains(key)) pending.add(key);
   }
 
-  bool _validRef(String ref, String identity) {
+  bool ownsCredentialRef(String ref, String identity) {
     AppLog.instance.trace(
-      "lib/services/account_service.dart::AccountService._validRef",
+      "lib/services/account_service.dart::AccountService.ownsCredentialRef",
     );
-    return RegExp(
-      '^${RegExp.escape('$_prefix$identity.')}[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\$',
-    ).hasMatch(ref);
+    return _ownsNamespace(ref) &&
+        _credentialRef.firstMatch(ref)?.group(1) == identity;
   }
 
   /// Failed deletion remains journalled for the next load/commit. It does not
@@ -1199,9 +1320,8 @@ class AccountService {
       "lib/services/account_service.dart::AccountService._cleanupSecrets",
     );
 
-    final pending = List.of(
-      storage.state['credentialCleanup'] as List? ?? const [],
-    );
+    if (!credentialCleanupPending) return;
+    final pending = (storage.state['credentialCleanup'] as List).toSet();
     final referenced = (storage.state['accounts'] as Map).values
         .whereType<Map>()
         .map((account) {
@@ -1211,22 +1331,30 @@ class AccountService {
           return account['credentialRef'];
         })
         .toSet();
-    for (final ref in pending) {
-      if (ref is! String ||
-          !ref.startsWith(_prefix) ||
-          referenced.contains(ref))
-        continue;
+    final finished = <String>{};
+    for (final ref in pending.cast<String>()) {
       try {
-        await secrets.delete(ref);
-        await storage.transaction((state) {
-          AppLog.instance.trace(
-            "lib/services/account_service.dart::AccountService._cleanupSecrets.closure#2",
-          );
-          (state['credentialCleanup'] as List).remove(ref);
-        });
+        // Drop foreign or stale journal entries, never their secrets.
+        if (_ownsNamespace(ref) &&
+            _credentialRef.hasMatch(ref) &&
+            !referenced.contains(ref)) {
+          await secrets.delete(ref);
+        }
+        finished.add(ref);
       } catch (error, stack) {
         _recordFailure('Cleaning unused credentials failed', error, stack);
       }
+    }
+    if (finished.isEmpty) return;
+    try {
+      await storage.transaction((state) {
+        AppLog.instance.trace(
+          "lib/services/account_service.dart::AccountService._cleanupSecrets.closure#2",
+        );
+        (state['credentialCleanup'] as List).removeWhere(finished.contains);
+      });
+    } catch (error, stack) {
+      _recordFailure('Saving credential cleanup failed', error, stack);
     }
   }
 

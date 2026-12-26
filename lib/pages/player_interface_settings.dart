@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../common/widgets/local_panel.dart';
@@ -188,7 +190,7 @@ class _PlayerInterfaceSettingsState extends State<_PlayerInterfaceSettings> {
                         AppLog.instance.trace(
                           'lib/pages/player_interface_settings.dart::_PlayerInterfaceSettingsState.build.closure#1.closure#1',
                         );
-                        _select(action, value == true);
+                        unawaited(_select(action, value == true));
                       },
               ),
           ],

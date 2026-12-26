@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../services/app_log.dart';
@@ -115,7 +117,7 @@ class ContentPaging extends StatelessWidget {
                     AppLog.instance.trace(
                       'lib/common/widgets/content_paging.dart::ContentPaging.build.closure#1',
                     );
-                    onPage(page - 1);
+                    unawaited(onPage(page - 1));
                   },
             icon: const AppIcon(Icons.chevron_left),
           ),
@@ -127,7 +129,7 @@ class ContentPaging extends StatelessWidget {
                       AppLog.instance.trace(
                         'lib/common/widgets/content_paging.dart::ContentPaging.build.closure#2',
                       );
-                      _jumpToPage(context);
+                      unawaited(_jumpToPage(context));
                     },
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -151,7 +153,7 @@ class ContentPaging extends StatelessWidget {
                     AppLog.instance.trace(
                       'lib/common/widgets/content_paging.dart::ContentPaging.build.closure#3',
                     );
-                    onPage(page + 1);
+                    unawaited(onPage(page + 1));
                   },
             icon: const AppIcon(Icons.chevron_right),
           ),

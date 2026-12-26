@@ -39,12 +39,18 @@ class AlbumCache extends ChangeNotifier {
 
   static const _maxMetadataBytes = 8 * 1024 * 1024;
   static const _maxCoverBytes = 5 * 1024 * 1024;
+  static const _maxAlbums = 256;
+  static const _maxCacheBytes = 128 * 1024 * 1024;
   final String directory;
   final Lock _disk = Lock();
   final Map<String, CachedAlbum> _albums = {};
   final Map<String, int> _revisions = {};
   final Map<String, Future<void>> _refreshes = {};
   final Map<String, Uri?> _coverUrls = {};
+  final Map<String, Uri> _coverSources = {};
+  final Map<(String, Uri), Future<void>> _coverRefreshes = {};
+  final Map<String, int> _cacheSizes = {};
+  int _cacheBytes = 0;
   final Set<Future<void>> _pending = {};
   bool _loaded = false, _closing = false;
   Future<void>? _closeFuture;
@@ -54,7 +60,12 @@ class AlbumCache extends ChangeNotifier {
     AppLog.instance.trace(
       "lib/services/album_cache.dart::AlbumCache.operator[]",
     );
-    return _albums[xmlyIdentifier(albumId)];
+    final id = xmlyIdentifier(albumId);
+    if (_loaded) {
+      final size = _cacheSizes.remove(id);
+      if (size != null) _cacheSizes[id] = size;
+    }
+    return _albums[id];
   }
 
   Iterable<CachedAlbum> get albums {
@@ -68,21 +79,23 @@ class AlbumCache extends ChangeNotifier {
     AppLog.instance.trace("lib/services/album_cache.dart::AlbumCache._track");
 
     _pending.add(future);
-    future.then<void>(
-      (_) {
-        AppLog.instance.trace(
-          "lib/services/album_cache.dart::AlbumCache._track.closure#1",
-        );
+    unawaited(
+      future.then<void>(
+        (_) {
+          AppLog.instance.trace(
+            "lib/services/album_cache.dart::AlbumCache._track.closure#1",
+          );
 
-        _pending.remove(future);
-      },
-      onError: (Object error, StackTrace stack) {
-        AppLog.instance.trace(
-          "lib/services/album_cache.dart::AlbumCache._track.closure#2",
-        );
+          _pending.remove(future);
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/album_cache.dart::AlbumCache._track.closure#2",
+          );
 
-        _pending.remove(future);
-      },
+          _pending.remove(future);
+        },
+      ),
     );
     return future;
   }
@@ -113,16 +126,44 @@ class AlbumCache extends ChangeNotifier {
               FileSystemEntityType.directory) {
             throw const FileSystemException('Invalid album cache directory');
           }
+          final entries =
+              <({Directory folder, int bytes, DateTime modified})>[];
           await for (final entry in root.list(followLinks: false)) {
-            if (entry is! Directory ||
-                !RegExp(r'^[1-9][0-9]{0,18}$')
+            if (entry is Directory &&
+                RegExp(r'^[1-9][0-9]{0,18}$')
                     .hasMatch(p.basename(entry.path))) {
-              continue;
+              final measured = await _measureAlbum(entry);
+              entries.add((
+                folder: entry,
+                bytes: measured.bytes,
+                modified: measured.modified,
+              ));
             }
-            final id = p.basename(entry.path);
+          }
+          entries.sort((a, b) {
+            AppLog.instance.trace(
+              "lib/services/album_cache.dart::AlbumCache.load.closure#1.closure#1",
+            );
+            return a.modified.compareTo(b.modified);
+          });
+          _cacheSizes.clear();
+          _cacheBytes = 0;
+          for (final entry in entries) {
+            _cacheSizes[p.basename(entry.folder.path)] = entry.bytes;
+            _cacheBytes += entry.bytes;
+          }
+          // Select the retained set before parsing metadata or reading artwork.
+          await _trim();
+          final loadedAlbums = <String, CachedAlbum>{};
+          final loadedRevisions = <String, int>{};
+          final loadedSources = <String, Uri>{};
+          for (final id in _cacheSizes.keys) {
+            final entry = Directory(p.join(directory, id));
             CachedAlbum? latest;
             var revision = 0;
             String? fallbackCover;
+            Uri? latestSource, fallbackSource;
+            final covers = <String, String?>{};
             for (var slot = 0; slot < 2; slot++) {
               try {
                 final file = File(p.join(entry.path, 'index.$slot.json'));
@@ -150,11 +191,26 @@ class AlbumCache extends ChangeNotifier {
                     throw const FormatException();
                   tracks[track.id] = track;
                 }
-                final cover = await _localCover(entry.path, value['cover']);
-                fallbackCover ??= cover;
+                final name = value['cover'];
+                final String? cover;
+                if (name is String && covers.containsKey(name)) {
+                  cover = covers[name];
+                } else {
+                  cover = await _localCover(entry.path, name);
+                  if (name is String) covers[name] = cover;
+                }
+                final sourceValue = _publicCover(value['coverSource']);
+                final source = sourceValue == null
+                    ? null
+                    : Uri.parse(sourceValue);
+                if (fallbackCover == null && cover != null) {
+                  fallbackCover = cover;
+                  fallbackSource = source;
+                }
                 final currentRevision = value['revision'] as int;
                 if (currentRevision > revision) {
                   revision = currentRevision;
+                  latestSource = source;
                   latest = CachedAlbum(
                     album: album,
                     tracks: _ordered(tracks.values),
@@ -169,7 +225,7 @@ class AlbumCache extends ChangeNotifier {
                   error: error,
                   stackTrace: stack,
                 );
-                continue;
+                rethrow;
               } on FormatException catch (error, stack) {
                 AppLog.instance.write(
                   AppLogLevel.warning,
@@ -200,14 +256,27 @@ class AlbumCache extends ChangeNotifier {
               }
             }
             if (latest != null) {
-              _albums[id] = CachedAlbum(
+              loadedAlbums[id] = CachedAlbum(
                 album: latest.album,
                 tracks: latest.tracks,
                 coverPath: latest.coverPath ?? fallbackCover,
               );
-              _revisions[id] = revision;
+              loadedRevisions[id] = revision;
+              final source = latest.coverPath == null
+                  ? fallbackSource
+                  : latestSource;
+              if (source != null) loadedSources[id] = source;
             }
           }
+          _albums
+            ..clear()
+            ..addAll(loadedAlbums);
+          _revisions
+            ..clear()
+            ..addAll(loadedRevisions);
+          _coverSources
+            ..clear()
+            ..addAll(loadedSources);
         } on FileSystemException catch (error, stack) {
           AppLog.instance.write(
             AppLogLevel.warning,
@@ -217,6 +286,7 @@ class AlbumCache extends ChangeNotifier {
             stackTrace: stack,
           );
           // Optional public cache cannot prevent the application from opening.
+          return;
         }
         _loaded = true;
         if (_albums.isNotEmpty) notifyListeners();
@@ -277,21 +347,23 @@ class AlbumCache extends ChangeNotifier {
       }),
     );
     _refreshes[id] = future;
-    future.then<void>(
-      (_) {
-        AppLog.instance.trace(
-          "lib/services/album_cache.dart::AlbumCache.refresh.closure#2",
-        );
+    unawaited(
+      future.then<void>(
+        (_) {
+          AppLog.instance.trace(
+            "lib/services/album_cache.dart::AlbumCache.refresh.closure#2",
+          );
 
-        _refreshes.remove(id);
-      },
-      onError: (Object error, StackTrace stack) {
-        AppLog.instance.trace(
-          "lib/services/album_cache.dart::AlbumCache.refresh.closure#3",
-        );
+          unawaited(_refreshes.remove(id));
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/album_cache.dart::AlbumCache.refresh.closure#3",
+          );
 
-        _refreshes.remove(id);
-      },
+          unawaited(_refreshes.remove(id));
+        },
+      ),
     );
     return future;
   }
@@ -306,6 +378,10 @@ class AlbumCache extends ChangeNotifier {
       );
 
       try {
+        if (!_loaded) await load();
+        if (!_loaded) {
+          throw const FileSystemException('Album cache is unavailable');
+        }
         if (page.total < 0 ||
             page.album.total != page.total ||
             page.page < 1 ||
@@ -423,64 +499,92 @@ class AlbumCache extends ChangeNotifier {
     AppLog.instance.trace(
       "lib/services/album_cache.dart::AlbumCache._rememberCover",
     );
-    return AppLog.instance.runWithErrorScope(() async {
-      AppLog.instance.trace(
-        "lib/services/album_cache.dart::AlbumCache._rememberCover.closure#1",
-      );
-
-      try {
-        final bytes = await _fetchCover(uri);
-        if (bytes == null) return;
-        await _disk.synchronized(() async {
+    if (_coverSources[albumId] == uri && _albums[albumId]?.coverPath != null) {
+      return Future.value();
+    }
+    final key = (albumId, uri);
+    final existing = _coverRefreshes[key];
+    if (existing != null) return existing;
+    final future = AppLog.instance
+        .runWithErrorScope(() async {
           AppLog.instance.trace(
-            "lib/services/album_cache.dart::AlbumCache._rememberCover.closure#1.closure#1",
+            "lib/services/album_cache.dart::AlbumCache._rememberCover.closure#1",
           );
 
-          if (_closing || _coverUrls[albumId] != uri) return;
-          final current = _albums[albumId];
-          if (current == null) return;
-          final folder = Directory(p.join(directory, albumId));
-          if (await FileSystemEntity.type(directory, followLinks: false) !=
-                  FileSystemEntityType.directory ||
-              await FileSystemEntity.type(folder.path, followLinks: false) !=
-                  FileSystemEntityType.directory) {
-            throw const FileSystemException('Invalid album cache directory');
+          try {
+            final bytes = await _fetchCover(uri);
+            if (bytes == null) return;
+            await _disk.synchronized(() async {
+              AppLog.instance.trace(
+                "lib/services/album_cache.dart::AlbumCache._rememberCover.closure#1.closure#1",
+              );
+
+              if (_closing || _coverUrls[albumId] != uri) return;
+              final current = _albums[albumId];
+              if (current == null) return;
+              final folder = Directory(p.join(directory, albumId));
+              if (await FileSystemEntity.type(directory, followLinks: false) !=
+                      FileSystemEntityType.directory ||
+                  await FileSystemEntity.type(
+                        folder.path,
+                        followLinks: false,
+                      ) !=
+                      FileSystemEntityType.directory) {
+                throw const FileSystemException(
+                  'Invalid album cache directory',
+                );
+              }
+              final digest = sha256.convert(bytes).toString();
+              final target = File(p.join(folder.path, '$digest.cover'));
+              if (await FileSystemEntity.type(
+                        target.path,
+                        followLinks: false,
+                      ) !=
+                      FileSystemEntityType.file ||
+                  (await sha256.bind(target.openRead()).single).toString() !=
+                      digest) {
+                await _commit(target, bytes);
+              }
+              // Use the newest metadata; late artwork must not restore an old page.
+              await _saveAlbum(
+                folder,
+                CachedAlbum(
+                  album: current.album,
+                  tracks: current.tracks,
+                  coverPath: target.path,
+                ),
+                coverSource: uri,
+              );
+            });
+          } catch (error, stack) {
+            if (!AppLog.instance.errorWasRecorded(error) && !_closing) {
+              AppLog.instance.write(
+                AppLogLevel.warning,
+                'album_cache',
+                'Album artwork cache failed',
+                error: error,
+                stackTrace: stack,
+              );
+            }
+            // Optional artwork never replaces a usable catalogue or local cover.
           }
-          final digest = sha256.convert(bytes).toString();
-          final target = File(p.join(folder.path, '$digest.cover'));
-          if (await FileSystemEntity.type(target.path, followLinks: false) !=
-                  FileSystemEntityType.file ||
-              (await sha256.bind(target.openRead()).single).toString() !=
-                  digest) {
-            await _commit(target, bytes);
-          }
-          // Use the newest metadata; late artwork must not restore an old page.
-          await _saveAlbum(
-            folder,
-            CachedAlbum(
-              album: current.album,
-              tracks: current.tracks,
-              coverPath: target.path,
-            ),
+        })
+        .whenComplete(() {
+          AppLog.instance.trace(
+            "lib/services/album_cache.dart::AlbumCache._rememberCover.closure#2",
           );
+          unawaited(_coverRefreshes.remove(key));
         });
-      } catch (error, stack) {
-        if (!AppLog.instance.errorWasRecorded(error) && !_closing) {
-          AppLog.instance.write(
-            AppLogLevel.warning,
-            'album_cache',
-            'Album artwork cache failed',
-            error: error,
-            stackTrace: stack,
-          );
-        }
-        // Optional artwork never replaces a usable catalogue or local cover.
-      }
-    });
+    _coverRefreshes[key] = future;
+    return future;
   }
 
   // Called only while holding _disk, for metadata and artwork commits alike.
-  Future<void> _saveAlbum(Directory folder, CachedAlbum next) async {
+  Future<void> _saveAlbum(
+    Directory folder,
+    CachedAlbum next, {
+    Uri? coverSource,
+  }) async {
     AppLog.instance.trace(
       "lib/services/album_cache.dart::AlbumCache._saveAlbum",
     );
@@ -488,6 +592,7 @@ class AlbumCache extends ChangeNotifier {
     final albumId = next.album.id;
     final revision = (_revisions[albumId] ?? 0) + 1;
     final coverPath = next.coverPath;
+    final source = coverSource ?? _coverSources[albumId];
     final bytes = utf8.encode(
       jsonEncode({
         'version': 1,
@@ -502,6 +607,7 @@ class AlbumCache extends ChangeNotifier {
           return value;
         }).toList(),
         'cover': coverPath == null ? null : p.basename(coverPath),
+        'coverSource': _publicCover(source?.toString()),
       }),
     );
     if (bytes.length > _maxMetadataBytes)
@@ -513,8 +619,75 @@ class AlbumCache extends ChangeNotifier {
     );
     _albums[albumId] = next;
     _revisions[albumId] = revision;
+    if (source != null) _coverSources[albumId] = source;
     await _removeUnusedCovers(folder);
+    try {
+      final measured = await _measureAlbum(folder);
+      _cacheBytes -= _cacheSizes.remove(albumId) ?? 0;
+      _cacheSizes[albumId] = measured.bytes;
+      _cacheBytes += measured.bytes;
+      await _trim();
+    } on FileSystemException catch (error, stack) {
+      AppLog.instance.write(
+        AppLogLevel.warning,
+        'album_cache',
+        'Album cache cleanup failed',
+        error: error,
+        stackTrace: stack,
+      );
+    }
     notifyListeners();
+  }
+
+  static bool _cacheFileName(String name) {
+    AppLog.instance.trace(
+      "lib/services/album_cache.dart::AlbumCache._cacheFileName",
+    );
+    return name == 'index.0.json' ||
+        name == 'index.1.json' ||
+        RegExp(r'^[a-f0-9]{64}\.cover$').hasMatch(name);
+  }
+
+  static Future<({int bytes, DateTime modified})> _measureAlbum(
+    Directory folder,
+  ) async {
+    AppLog.instance.trace(
+      "lib/services/album_cache.dart::AlbumCache._measureAlbum",
+    );
+    var bytes = 0;
+    var modified = DateTime.fromMillisecondsSinceEpoch(0);
+    await for (final file in folder.list(followLinks: false)) {
+      if (file is! File || !_cacheFileName(p.basename(file.path))) continue;
+      final stat = await file.stat();
+      bytes += stat.size;
+      if (stat.modified.isAfter(modified)) modified = stat.modified;
+    }
+    return (bytes: bytes, modified: modified);
+  }
+
+  // Called under _disk. Only generated public metadata/artwork may be removed;
+  // never recursively delete a directory that might contain other local files.
+  Future<void> _trim() async {
+    AppLog.instance.trace("lib/services/album_cache.dart::AlbumCache._trim");
+    while (_cacheSizes.length > _maxAlbums || _cacheBytes > _maxCacheBytes) {
+      final id = _cacheSizes.keys.first;
+      final folder = Directory(p.join(directory, id));
+      if (await FileSystemEntity.type(folder.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        throw const FileSystemException('Invalid album cache directory');
+      }
+      await for (final file in folder.list(followLinks: false)) {
+        if (file is File && _cacheFileName(p.basename(file.path))) {
+          await file.delete();
+        }
+      }
+      if (await folder.list(followLinks: false).isEmpty) await folder.delete();
+      _cacheBytes -= _cacheSizes.remove(id)!;
+      _albums.remove(id);
+      _revisions.remove(id);
+      _coverUrls.remove(id);
+      _coverSources.remove(id);
+    }
   }
 
   static Album _album(Map<String, dynamic> value) {
@@ -648,7 +821,8 @@ class AlbumCache extends ChangeNotifier {
         return null;
       final bytes = await file.readAsBytes();
       if ('${sha256.convert(bytes)}.cover' != name) return null;
-      await _validateImage(bytes);
+      // Downloaded images were decoded before committing; the digest proves
+      // their bytes have not changed. Let the UI decode only artwork it uses.
       return file.path;
     } catch (error, stack) {
       AppLog.instance.write(

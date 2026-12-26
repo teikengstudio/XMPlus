@@ -110,7 +110,7 @@ class _AnchorPageState extends State<AnchorPage>
     super.initState();
     _tabs = TabController(length: 2, vsync: this)..addListener(_selectTab);
     widget.runtime.addListener(_runtimeChanged);
-    _refresh();
+    unawaited(_refresh());
   }
 
   @override
@@ -129,7 +129,7 @@ class _AnchorPageState extends State<AnchorPage>
         oldWidget.uid != widget.uid ||
         oldWidget.albumId != widget.albumId ||
         oldWidget.trackId != widget.trackId) {
-      _refresh();
+      unawaited(_refresh());
     }
   }
 
@@ -704,7 +704,7 @@ class _AnchorPageState extends State<AnchorPage>
     });
     final loaded = _selected == 0 ? _albums.page : _tracks.page;
     final busy = _selected == 0 ? _albums.busy : _tracks.busy;
-    if (loaded == 0 && !busy) _loadSelected();
+    if (loaded == 0 && !busy) unawaited(_loadSelected());
   }
 
   void _openAlbum(String albumId, {Track? track}) {

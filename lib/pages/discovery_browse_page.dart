@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../common/widgets/app_icon.dart';
 import '../api/xmly_anchor.dart' show AnchorProfile;
 import '../api/xmly_discovery.dart';
+import '../api/xmly_client.dart';
 import '../api/xmly_experience.dart';
 import '../common/widgets/app_header.dart';
 import '../common/widgets/app_tab_button.dart';
@@ -173,6 +174,7 @@ class DiscoveryCategoriesView extends StatefulWidget {
 }
 
 class _DiscoveryCategoriesViewState extends State<DiscoveryCategoriesView> {
+  late XmlyClient _client;
   List<CategoryGroup> _groups = const [];
   CategoryGroup? _group;
   DiscoveryPageResult<CategoryChannel>? _channels;
@@ -188,7 +190,9 @@ class _DiscoveryCategoriesViewState extends State<DiscoveryCategoriesView> {
       'lib/pages/discovery_browse_page.dart::_DiscoveryCategoriesViewState.initState',
     );
     super.initState();
-    _load(reloadGroups: true);
+    _client = widget.runtime.client;
+    widget.runtime.addListener(_accountChanged);
+    unawaited(_load(reloadGroups: true));
   }
 
   @override
@@ -197,7 +201,24 @@ class _DiscoveryCategoriesViewState extends State<DiscoveryCategoriesView> {
       'lib/pages/discovery_browse_page.dart::_DiscoveryCategoriesViewState.didUpdateWidget',
     );
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.runtime != widget.runtime) _load(reloadGroups: true);
+    if (oldWidget.runtime != widget.runtime) {
+      oldWidget.runtime.removeListener(_accountChanged);
+      widget.runtime.addListener(_accountChanged);
+      _accountChanged();
+    }
+  }
+
+  void _accountChanged() {
+    AppLog.instance.trace(
+      'lib/pages/discovery_browse_page.dart::_DiscoveryCategoriesViewState._accountChanged',
+    );
+    final client = widget.runtime.client;
+    if (identical(client, _client)) return;
+    _client = client;
+    _groups = const [];
+    _group = null;
+    _channels = null;
+    unawaited(_load(reloadGroups: true));
   }
 
   Future<void> _load({
@@ -211,7 +232,7 @@ class _DiscoveryCategoriesViewState extends State<DiscoveryCategoriesView> {
     _cancel?.complete();
     final cancel = _cancel = Completer<void>();
     final generation = ++_generation;
-    final client = widget.runtime.client;
+    final client = _client;
     final changedGroup = group != null && group.id != _group?.id;
     setState(() {
       AppLog.instance.trace(
@@ -311,6 +332,7 @@ class _DiscoveryCategoriesViewState extends State<DiscoveryCategoriesView> {
     );
     _generation++;
     _cancel?.complete();
+    widget.runtime.removeListener(_accountChanged);
     super.dispose();
   }
 
@@ -342,7 +364,8 @@ class _DiscoveryCategoriesViewState extends State<DiscoveryCategoriesView> {
                       AppLog.instance.trace(
                         'lib/pages/discovery_browse_page.dart::_DiscoveryCategoriesViewState.build.closure#2',
                       );
-                      if (group.id != _group?.id) _load(group: group);
+                      if (group.id != _group?.id)
+                        unawaited(_load(group: group));
                     },
                   ),
               ],
@@ -360,7 +383,7 @@ class _DiscoveryCategoriesViewState extends State<DiscoveryCategoriesView> {
                       AppLog.instance.trace(
                         'lib/pages/discovery_browse_page.dart::_DiscoveryCategoriesViewState.build.closure#3',
                       );
-                      _load(page: channels?.page ?? 1);
+                      unawaited(_load(page: channels?.page ?? 1));
                     },
               icon: const AppIcon(Icons.refresh_rounded),
             ),
@@ -392,7 +415,12 @@ class _DiscoveryCategoriesViewState extends State<DiscoveryCategoriesView> {
                     AppLog.instance.trace(
                       'lib/pages/discovery_browse_page.dart::_DiscoveryCategoriesViewState.build.closure#5',
                     );
-                    _load(reloadGroups: _groups.isEmpty, page: _requestedPage);
+                    unawaited(
+                      _load(
+                        reloadGroups: _groups.isEmpty,
+                        page: _requestedPage,
+                      ),
+                    );
                   },
           ),
         if (channels != null && channels.items.isNotEmpty)
@@ -513,6 +541,7 @@ class CategoryAlbumsPage extends StatefulWidget {
 }
 
 class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
+  late XmlyClient _client;
   CategoryChannelInfo? _info;
   String? _infoError;
   bool _infoBusy = false;
@@ -533,8 +562,37 @@ class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
       'lib/pages/discovery_browse_page.dart::_CategoryAlbumsPageState.initState',
     );
     super.initState();
-    _load();
-    if (widget.channel != null) _loadInfo();
+    _client = widget.runtime.client;
+    widget.runtime.addListener(_accountChanged);
+    unawaited(_load());
+    if (widget.channel != null) unawaited(_loadInfo());
+  }
+
+  @override
+  void didUpdateWidget(covariant CategoryAlbumsPage oldWidget) {
+    AppLog.instance.trace(
+      'lib/pages/discovery_browse_page.dart::_CategoryAlbumsPageState.didUpdateWidget',
+    );
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.runtime != widget.runtime) {
+      oldWidget.runtime.removeListener(_accountChanged);
+      widget.runtime.addListener(_accountChanged);
+      _accountChanged();
+    }
+  }
+
+  void _accountChanged() {
+    AppLog.instance.trace(
+      'lib/pages/discovery_browse_page.dart::_CategoryAlbumsPageState._accountChanged',
+    );
+    final client = widget.runtime.client;
+    if (identical(client, _client)) return;
+    _client = client;
+    _info = null;
+    _infoError = null;
+    _metadata = {};
+    unawaited(_load(clear: true));
+    if (widget.channel != null) unawaited(_loadInfo());
   }
 
   Future<void> _loadInfo() async {
@@ -554,7 +612,7 @@ class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
       _infoError = null;
     });
     try {
-      final client = widget.runtime.client;
+      final client = _client;
       final info = await client.withReadPolicy(
         () {
           AppLog.instance.trace(
@@ -601,7 +659,7 @@ class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
     _cancel?.complete();
     final cancel = _cancel = Completer<void>();
     final generation = ++_generation;
-    final client = widget.runtime.client;
+    final client = _client;
     final sort = _sort;
     final metadata = Map<int, int>.of(_metadata);
     setState(() {
@@ -663,6 +721,7 @@ class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
       'lib/pages/discovery_browse_page.dart::_CategoryAlbumsPageState._filters',
     );
     final info = _info;
+    final client = _client;
     if (info == null) return;
     var draft = Map<int, int>.of(_metadata);
     final result = await showLocalPanel<Map<int, int>>(
@@ -798,7 +857,7 @@ class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
         );
       },
     );
-    if (!mounted || result == null) return;
+    if (!mounted || result == null || !identical(client, _client)) return;
     if (result.length == _metadata.length &&
         result.entries.every((entry) {
           AppLog.instance.trace(
@@ -825,6 +884,7 @@ class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
     _infoGeneration++;
     _cancel?.complete();
     _infoCancel?.complete();
+    widget.runtime.removeListener(_accountChanged);
     super.dispose();
   }
 
@@ -879,7 +939,7 @@ class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
                         );
                         _sort = sort;
                       });
-                      _load(clear: true);
+                      unawaited(_load(clear: true));
                     },
                   ),
                 if (_info != null && _info!.dimensions.isNotEmpty)
@@ -916,7 +976,7 @@ class _CategoryAlbumsPageState extends State<CategoryAlbumsPage> {
                       AppLog.instance.trace(
                         'lib/pages/discovery_browse_page.dart::_CategoryAlbumsPageState.build.closure#3',
                       );
-                      _load(page: _requestedPage);
+                      unawaited(_load(page: _requestedPage));
                     },
             ),
           if (albums != null && albums.items.isNotEmpty)
@@ -982,6 +1042,7 @@ class DiscoveryRankingView extends StatefulWidget {
 }
 
 class _DiscoveryRankingViewState extends State<DiscoveryRankingView> {
+  late XmlyClient _client;
   List<RankCategory>? _categories;
   bool _busy = false;
   String? _error;
@@ -994,7 +1055,9 @@ class _DiscoveryRankingViewState extends State<DiscoveryRankingView> {
       'lib/pages/discovery_browse_page.dart::_DiscoveryRankingViewState.initState',
     );
     super.initState();
-    _load();
+    _client = widget.runtime.client;
+    widget.runtime.addListener(_accountChanged);
+    unawaited(_load());
   }
 
   @override
@@ -1003,7 +1066,22 @@ class _DiscoveryRankingViewState extends State<DiscoveryRankingView> {
       'lib/pages/discovery_browse_page.dart::_DiscoveryRankingViewState.didUpdateWidget',
     );
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.runtime != widget.runtime) _load();
+    if (oldWidget.runtime != widget.runtime) {
+      oldWidget.runtime.removeListener(_accountChanged);
+      widget.runtime.addListener(_accountChanged);
+      _accountChanged();
+    }
+  }
+
+  void _accountChanged() {
+    AppLog.instance.trace(
+      'lib/pages/discovery_browse_page.dart::_DiscoveryRankingViewState._accountChanged',
+    );
+    final client = widget.runtime.client;
+    if (identical(client, _client)) return;
+    _client = client;
+    _categories = null;
+    unawaited(_load());
   }
 
   Future<void> _load() async {
@@ -1021,7 +1099,7 @@ class _DiscoveryRankingViewState extends State<DiscoveryRankingView> {
       _error = null;
     });
     try {
-      final client = widget.runtime.client;
+      final client = _client;
       final categories = await client.withReadPolicy(
         () {
           AppLog.instance.trace(
@@ -1067,6 +1145,7 @@ class _DiscoveryRankingViewState extends State<DiscoveryRankingView> {
     );
     _generation++;
     _cancel?.complete();
+    widget.runtime.removeListener(_accountChanged);
     super.dispose();
   }
 
@@ -1084,6 +1163,7 @@ class _DiscoveryRankingViewState extends State<DiscoveryRankingView> {
           return category.tabs.isNotEmpty;
         })) {
       return _RankBrowser(
+        key: ObjectKey(_client),
         runtime: widget.runtime,
         categories: categories,
         onDownload: widget.onDownload,
@@ -1113,6 +1193,7 @@ class _RankBrowser extends StatefulWidget {
     this.tabsBusy = false,
     this.tabsError,
     this.reloadTabs,
+    super.key,
   });
   final AppRuntime runtime;
   final List<RankCategory> categories;
@@ -1147,7 +1228,7 @@ class _RankBrowserState extends State<_RankBrowser> {
     );
     super.initState();
     _selectInitial();
-    _load();
+    unawaited(_load());
   }
 
   void _selectInitial() {
@@ -1197,7 +1278,7 @@ class _RankBrowserState extends State<_RankBrowser> {
           },
         );
       }
-      _load(clear: _tab.rankingId != oldRankingId);
+      unawaited(_load(clear: _tab.rankingId != oldRankingId));
     }
   }
 
@@ -1268,7 +1349,7 @@ class _RankBrowserState extends State<_RankBrowser> {
       );
       _tab = tab;
     });
-    _load(clear: true);
+    unawaited(_load(clear: true));
   }
 
   void _openAnchor(AnchorProfile anchor) {
@@ -1339,7 +1420,7 @@ class _RankBrowserState extends State<_RankBrowser> {
                             _category = category;
                             _tab = category.tabs.first;
                           });
-                          _load(clear: true);
+                          unawaited(_load(clear: true));
                         },
                 ),
             ],
@@ -1373,7 +1454,7 @@ class _RankBrowserState extends State<_RankBrowser> {
                     AppLog.instance.trace(
                       'lib/pages/discovery_browse_page.dart::_RankBrowserState.build.closure#4',
                     );
-                    _load();
+                    unawaited(_load());
                   },
             icon: const AppIcon(Icons.refresh_rounded),
           ),
@@ -1393,7 +1474,7 @@ class _RankBrowserState extends State<_RankBrowser> {
                     AppLog.instance.trace(
                       'lib/pages/discovery_browse_page.dart::_RankBrowserState.build.closure#5',
                     );
-                    _load();
+                    unawaited(_load());
                   },
           ),
         if (blocks != null)

@@ -1,7 +1,11 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../common/widgets/app_header.dart';
 import '../app.dart';
@@ -27,11 +31,15 @@ class StartupPage extends StatefulWidget {
   }
 }
 
-class _StartupPageState extends State<StartupPage> {
+class _StartupPageState extends State<StartupPage> with WindowListener {
   final _navigator = GlobalKey<NavigatorState>();
   final _promptRoutes = LogUploadPromptObserver();
   final _sentryRoutes = SentryNavigatorObserver();
   AppRuntime? _runtime;
+  AppRuntime? _pendingRuntime;
+  AppStorage? _pendingStorage;
+  Future<void>? _openWork, _closeWork;
+  bool _closing = false;
   String? _directory;
   String? _error;
   bool _opening = false;
@@ -47,129 +55,218 @@ class _StartupPageState extends State<StartupPage> {
     );
 
     super.initState();
-    _open();
+    if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+      windowManager.addListener(this);
+    }
+    unawaited(_open());
   }
 
   Future<void> _open([String? selected]) {
     AppLog.instance.trace(
       "lib/pages/startup_page.dart::_StartupPageState._open",
     );
-    return AppLog.instance.runWithErrorScope(() async {
-      AppLog.instance.trace(
-        "lib/pages/startup_page.dart::_StartupPageState._open.closure#1",
-      );
+    if (_closing || !mounted) return Future.value();
+    return _openWork ??= AppLog.instance
+        .runWithErrorScope(() async {
+          AppLog.instance.trace(
+            "lib/pages/startup_page.dart::_StartupPageState._open.closure#1",
+          );
 
-      if (_opening) return;
+          if (_opening) return;
+          setState(() {
+            AppLog.instance.trace(
+              "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#1",
+            );
+
+            _opening = true;
+            _error = null;
+          });
+          AppStorage? candidate;
+          var invalidDirectoryArgument = false;
+          try {
+            await _pendingStorage?.close();
+            _pendingStorage = null;
+            _pendingRuntime = null;
+            if (selected != null) _directory = selected;
+            if (_directory == null) {
+              try {
+                _directory = startupDataDirectory(widget.arguments);
+              } on FormatException {
+                invalidDirectoryArgument = true;
+                rethrow;
+              }
+              _directory ??= (await getApplicationSupportDirectory()).path;
+            }
+            candidate = await AppStorage.open(_directory!);
+            _pendingStorage = candidate;
+            AppRuntime.applyLogSettings(candidate.state['settings'] as Map);
+            // Validate persisted presentation values before leaving recovery UI.
+            final appearance = AppAppearance(candidate);
+            if (mounted) {
+              setState(() {
+                AppLog.instance.trace(
+                  "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#2",
+                );
+
+                _themeMode = appearance.themeMode;
+                _seedColor = appearance.seedColor;
+                _textScale = appearance.textScale;
+                _oledBlack = appearance.oledBlack;
+              });
+            }
+            appearance.dispose();
+            final runtime = AppRuntime(
+              storage: candidate,
+              secrets: FlutterCredentialStore(),
+            );
+            _pendingRuntime = runtime;
+            await runtime.load();
+            candidate = null;
+            _pendingStorage = null;
+            if (!mounted) {
+              if (await runtime.close()) _pendingRuntime = null;
+              return;
+            }
+            if (_closing) return;
+            setState(() {
+              AppLog.instance.trace(
+                "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#3",
+              );
+
+              _runtime = runtime;
+              _pendingRuntime = null;
+            });
+          } catch (error, stackTrace) {
+            final expected =
+                (error is StorageException &&
+                    const {'directory', 'locked'}.contains(error.code)) ||
+                invalidDirectoryArgument;
+            if (!expected) {
+              if (!AppLog.instance.errorWasRecorded(error)) {
+                AppLog.instance.write(
+                  AppLogLevel.error,
+                  'startup',
+                  '无法打开资料目录',
+                  error: error,
+                  stackTrace: stackTrace,
+                  promptUser: true,
+                );
+              }
+              AppLog.instance.requestUploadPrompt();
+            }
+            try {
+              await candidate?.close();
+              if (candidate != null) _pendingStorage = null;
+              if (candidate != null) _pendingRuntime = null;
+            } catch (cleanupError, cleanupStack) {
+              AppLog.instance.write(
+                AppLogLevel.warning,
+                'startup',
+                '启动失败后的资料清理未完成',
+                error: cleanupError,
+                stackTrace: cleanupStack,
+                promptUser: false,
+              );
+            } finally {
+              await AppLog.instance.flush();
+            }
+            if (mounted)
+              setState(() {
+                AppLog.instance.trace(
+                  "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#4",
+                );
+
+                _error =
+                    error is StorageException ||
+                        error is FormatException ||
+                        error is AccountException
+                    ? error.toString()
+                    : '无法打开资料目录，请检查目录权限后重试';
+              });
+          } finally {
+            if (mounted)
+              setState(() {
+                AppLog.instance.trace(
+                  "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#5",
+                );
+
+                _opening = false;
+              });
+          }
+        })
+        .whenComplete(() {
+          AppLog.instance.trace(
+            'lib/pages/startup_page.dart::_StartupPageState._open.closure#2',
+          );
+          _openWork = null;
+        });
+  }
+
+  @override
+  void onWindowClose() {
+    AppLog.instance.trace(
+      'lib/pages/startup_page.dart::_StartupPageState.onWindowClose',
+    );
+    if (_runtime?.requestExit != null) return;
+    _pendingRuntime ??= _runtime;
+    _runtime = null;
+    unawaited(_closeStartup());
+  }
+
+  Future<void> _closeStartup() {
+    AppLog.instance.trace(
+      'lib/pages/startup_page.dart::_StartupPageState._closeStartup',
+    );
+    if (_closeWork != null) return _closeWork!;
+    _closing = true;
+    if (mounted)
       setState(() {
         AppLog.instance.trace(
-          "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#1",
+          'lib/pages/startup_page.dart::_StartupPageState._closeStartup.closure#1',
         );
-
-        _opening = true;
         _error = null;
       });
-      AppStorage? candidate;
-      var invalidDirectoryArgument = false;
-      try {
-        if (selected != null) _directory = selected;
-        if (_directory == null) {
-          try {
-            _directory = startupDataDirectory(widget.arguments);
-          } on FormatException {
-            invalidDirectoryArgument = true;
-            rethrow;
-          }
-          _directory ??= (await getApplicationSupportDirectory()).path;
-        }
-        candidate = await AppStorage.open(_directory!);
-        AppRuntime.applyLogSettings(candidate.state['settings'] as Map);
-        // Validate persisted presentation values before leaving recovery UI.
-        final appearance = AppAppearance(candidate);
-        if (mounted) {
-          setState(() {
-            AppLog.instance.trace(
-              "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#2",
-            );
-
-            _themeMode = appearance.themeMode;
-            _seedColor = appearance.seedColor;
-            _textScale = appearance.textScale;
-            _oledBlack = appearance.oledBlack;
-          });
-        }
-        appearance.dispose();
-        final runtime = AppRuntime(
-          storage: candidate,
-          secrets: FlutterCredentialStore(),
-        );
-        await runtime.load();
-        if (!mounted) {
-          await candidate.close();
-          return;
-        }
+    return _closeWork = _finishStartupClose().whenComplete(() {
+      AppLog.instance.trace(
+        'lib/pages/startup_page.dart::_StartupPageState._closeStartup.closure#2',
+      );
+      _closeWork = null;
+      if (mounted)
         setState(() {
           AppLog.instance.trace(
-            "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#3",
+            'lib/pages/startup_page.dart::_StartupPageState._closeStartup.closure#2.closure#1',
           );
-
-          _runtime = runtime;
         });
-      } catch (error, stackTrace) {
-        final expected =
-            (error is StorageException &&
-                const {'directory', 'locked'}.contains(error.code)) ||
-            invalidDirectoryArgument;
-        if (!expected) {
-          if (!AppLog.instance.errorWasRecorded(error)) {
-            AppLog.instance.write(
-              AppLogLevel.error,
-              'startup',
-              '无法打开资料目录',
-              error: error,
-              stackTrace: stackTrace,
-              promptUser: true,
-            );
-          }
-          AppLog.instance.requestUploadPrompt();
-        }
-        try {
-          await candidate?.close();
-        } catch (cleanupError, cleanupStack) {
-          AppLog.instance.write(
-            AppLogLevel.warning,
-            'startup',
-            '启动失败后的资料清理未完成',
-            error: cleanupError,
-            stackTrace: cleanupStack,
-            promptUser: false,
-          );
-        } finally {
-          await AppLog.instance.flush();
-        }
-        if (mounted)
-          setState(() {
-            AppLog.instance.trace(
-              "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#4",
-            );
+    });
+  }
 
-            _error =
-                error is StorageException ||
-                    error is FormatException ||
-                    error is AccountException
-                ? error.toString()
-                : '无法打开资料目录，请检查目录权限后重试';
-          });
+  Future<void> _finishStartupClose() async {
+    AppLog.instance.trace(
+      'lib/pages/startup_page.dart::_StartupPageState._finishStartupClose',
+    );
+    try {
+      await _openWork;
+      final runtime = _pendingRuntime;
+      if (runtime != null && !await runtime.close()) {
+        throw StateError(runtime.lifecycleError ?? '退出未完成');
+      }
+      await _pendingStorage?.close();
+      _pendingStorage = null;
+      await windowManager.setPreventClose(false);
+      await windowManager.close();
+    } catch (_) {
+      try {
+        await windowManager.setPreventClose(true);
       } finally {
         if (mounted)
           setState(() {
             AppLog.instance.trace(
-              "lib/pages/startup_page.dart::_StartupPageState._open.closure#1.closure#5",
+              'lib/pages/startup_page.dart::_StartupPageState._finishStartupClose.closure#1',
             );
-
-            _opening = false;
+            _error = '退出未完成，请重试退出';
           });
       }
-    });
+    }
   }
 
   Future<void> _choose() {
@@ -212,6 +309,9 @@ class _StartupPageState extends State<StartupPage> {
       "lib/pages/startup_page.dart::_StartupPageState.dispose",
     );
 
+    if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+      windowManager.removeListener(this);
+    }
     _promptRoutes.dispose();
     super.dispose();
   }
@@ -290,7 +390,8 @@ class _StartupPageState extends State<StartupPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (_opening) const CircularProgressIndicator(),
+                        if (_opening || (_closing && _closeWork != null))
+                          const CircularProgressIndicator(),
                         if (_error != null) ...[
                           Text(_error!, textAlign: TextAlign.center),
                           const SizedBox(height: 16),
@@ -308,14 +409,19 @@ class _StartupPageState extends State<StartupPage> {
                                         AppLog.instance.trace(
                                           "lib/pages/startup_page.dart::_StartupPageState.build.closure#2.closure#1",
                                         );
-                                        _open();
+                                        if (_closing) {
+                                          unawaited(_closeStartup());
+                                        } else {
+                                          unawaited(_open());
+                                        }
                                       },
-                                child: const Text('重试'),
+                                child: Text(_closing ? '重试退出' : '重试'),
                               ),
-                              OutlinedButton(
-                                onPressed: _opening ? null : _choose,
-                                child: const Text('选择其他资料目录'),
-                              ),
+                              if (!_closing)
+                                OutlinedButton(
+                                  onPressed: _opening ? null : _choose,
+                                  child: const Text('选择其他资料目录'),
+                                ),
                             ],
                           ),
                         ],

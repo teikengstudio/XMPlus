@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -44,7 +45,7 @@ class _AlbumSimilarSectionState extends State<AlbumSimilarSection> {
       "lib/pages/album_similar_section.dart::_AlbumSimilarSectionState.initState",
     );
     super.initState();
-    _load();
+    unawaited(_load());
   }
 
   @override
@@ -55,7 +56,7 @@ class _AlbumSimilarSectionState extends State<AlbumSimilarSection> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.albumId != widget.albumId ||
         oldWidget.client != widget.client) {
-      _load();
+      unawaited(_load());
     }
   }
 

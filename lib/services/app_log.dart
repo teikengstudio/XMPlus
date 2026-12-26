@@ -494,8 +494,13 @@ class AppLog {
     return bytes.takeBytes();
   }
 
+  DateTime? _retryFlushAt;
+  int _flushFailures = 0;
+
   void _scheduleFlush() {
     if (_automaticFlushQueued || !_initialized || _closed) return;
+    final retryAt = _retryFlushAt;
+    if (retryAt != null && DateTime.now().isBefore(retryAt)) return;
     _automaticFlushQueued = true;
     scheduleMicrotask(() async {
       _urgentFlush = false;
@@ -665,6 +670,8 @@ class AppLog {
       _committedLength = length;
       batchCommitted = true;
       _persistenceError = null;
+      _retryFlushAt = null;
+      _flushFailures = 0;
       _notify();
     } catch (error) {
       if (!batchCommitted) {
@@ -681,6 +688,8 @@ class AppLog {
           _pendingBytes += line.bytes.length;
         }
       }
+      if (_flushFailures < 6) _flushFailures++;
+      _retryFlushAt = DateTime.now().add(Duration(seconds: 1 << _flushFailures));
       _fail(error);
     } finally {
       try {

@@ -157,7 +157,7 @@ class XmlyHistory {
       }
       final data = _data(response);
       final raw = data['listenModels'];
-      final more = data['hasMore'] ?? false;
+      final more = data['hasMore'];
       if (raw is! List || more is! bool || raw.length > 100) {
         throw XmlyException('invalid_response', '历史分页格式无效');
       }

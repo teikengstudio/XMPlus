@@ -39,10 +39,8 @@ class DownloadTask {
     this.receivedBytes = 0,
     this.totalBytes,
     this.bytesPerSecond = 0,
-    this.retryCount = 0,
     this.receiptOperationId,
     this.finalPath,
-    this.retryAt,
     this.attemptedAccounts = const [],
   }) : settings = settings is _SettingsSnapshot
            ? settings
@@ -55,14 +53,13 @@ class DownloadTask {
   final Map<String, dynamic> settings;
   final DateTime createdAt;
   final DownloadState state;
-  final int costSeconds, receivedBytes, retryCount;
+  final int costSeconds, receivedBytes;
   final int? expectedBalance, totalBytes;
   final bool userConfirmed, needsConfirmation, processingFailed;
   final bool outputMissing, outputDeleted;
   final String? error, warning, actualQuality, receiptOperationId, finalPath;
   final String? errorCode;
   final double bytesPerSecond;
-  final DateTime? retryAt;
   final List<String> attemptedAccounts;
 
   bool get deduplicates {
@@ -101,10 +98,8 @@ class DownloadTask {
     int? receivedBytes,
     Object? totalBytes = _keep,
     double? bytesPerSecond,
-    int? retryCount,
     Object? receiptOperationId = _keep,
     Object? finalPath = _keep,
-    Object? retryAt = _keep,
     Object? warning = _keep,
     Object? actualQuality = _keep,
     bool? processingFailed,
@@ -144,14 +139,12 @@ class DownloadTask {
           ? this.totalBytes
           : totalBytes as int?,
       bytesPerSecond: bytesPerSecond ?? this.bytesPerSecond,
-      retryCount: retryCount ?? this.retryCount,
       receiptOperationId: identical(receiptOperationId, _keep)
           ? this.receiptOperationId
           : receiptOperationId as String?,
       finalPath: identical(finalPath, _keep)
           ? this.finalPath
           : finalPath as String?,
-      retryAt: identical(retryAt, _keep) ? this.retryAt : retryAt as DateTime?,
       attemptedAccounts: attemptedAccounts ?? this.attemptedAccounts,
     );
   }
@@ -180,10 +173,8 @@ class DownloadTask {
       'outputMissing': outputMissing,
       'outputDeleted': outputDeleted,
       'bytesPerSecond': bytesPerSecond,
-      'retryCount': retryCount,
       'receiptOperationId': receiptOperationId,
       'finalPath': finalPath,
-      'retryAt': retryAt?.toUtc().toIso8601String(),
       'attemptedAccounts': attemptedAccounts,
     };
   }
@@ -219,40 +210,44 @@ class DownloadTask {
         value['needsConfirmation'] is! bool) {
       throw const FormatException('下载任务资料无效');
     }
-    return DownloadTask(
-      id: value['id'] as String,
-      accountIdentity: value['accountIdentity'] as String,
-      track: Track.fromJson(Map<String, dynamic>.from(value['track'] as Map)),
-      rootDirectory: value['rootDirectory'] as String,
-      settings: Map<String, dynamic>.from(value['settings'] as Map),
-      createdAt: DateTime.parse(value['createdAt'] as String),
-      state: DownloadState.values.byName(value['state'] as String),
-      costSeconds: integer('costSeconds'),
-      expectedBalance: value['expectedBalance'] == null
-          ? null
-          : integer('expectedBalance'),
-      userConfirmed: value['userConfirmed'] as bool,
-      needsConfirmation: value['needsConfirmation'] as bool,
-      error: value['error'] as String?,
-      errorCode: value['errorCode'] as String?,
-      receivedBytes: integer('receivedBytes'),
-      warning: value['warning'] as String?,
-      actualQuality: value['actualQuality'] as String?,
-      processingFailed: value['processingFailed'] as bool? ?? false,
-      outputMissing: value['outputMissing'] as bool? ?? false,
-      outputDeleted: value['outputDeleted'] as bool? ?? false,
-      totalBytes: value['totalBytes'] == null ? null : integer('totalBytes'),
-      bytesPerSecond: rate.toDouble(),
-      retryCount: integer('retryCount'),
-      receiptOperationId: value['receiptOperationId'] as String?,
-      finalPath: value['finalPath'] as String?,
-      retryAt: value['retryAt'] == null
-          ? null
-          : DateTime.parse(value['retryAt'] as String),
-      attemptedAccounts: List<String>.unmodifiable(
-        (value['attemptedAccounts'] as List? ?? const []).cast<String>(),
-      ),
-    );
+    try {
+      return DownloadTask(
+        id: value['id'] as String,
+        accountIdentity: value['accountIdentity'] as String,
+        track: Track.fromJson(Map<String, dynamic>.from(value['track'] as Map)),
+        rootDirectory: value['rootDirectory'] as String,
+        settings: Map<String, dynamic>.from(value['settings'] as Map),
+        createdAt: DateTime.parse(value['createdAt'] as String),
+        state: DownloadState.values.byName(value['state'] as String),
+        costSeconds: integer('costSeconds'),
+        expectedBalance: value['expectedBalance'] == null
+            ? null
+            : integer('expectedBalance'),
+        userConfirmed: value['userConfirmed'] as bool,
+        needsConfirmation: value['needsConfirmation'] as bool,
+        error: value['error'] as String?,
+        errorCode: value['errorCode'] as String?,
+        receivedBytes: integer('receivedBytes'),
+        warning: value['warning'] as String?,
+        actualQuality: value['actualQuality'] as String?,
+        processingFailed: value['processingFailed'] as bool? ?? false,
+        outputMissing: value['outputMissing'] as bool? ?? false,
+        outputDeleted: value['outputDeleted'] as bool? ?? false,
+        totalBytes: value['totalBytes'] == null ? null : integer('totalBytes'),
+        bytesPerSecond: rate.toDouble(),
+        receiptOperationId: value['receiptOperationId'] as String?,
+        finalPath: value['finalPath'] as String?,
+        attemptedAccounts: List<String>.unmodifiable(
+          (value['attemptedAccounts'] as List? ?? const []).cast<String>(),
+        ),
+      );
+    } on XmlyException {
+      throw const FormatException('下载任务资料无效');
+    } on TypeError {
+      throw const FormatException('下载任务资料无效');
+    } on ArgumentError {
+      throw const FormatException('下载任务资料无效');
+    }
   }
 
   static Map<String, dynamic> _snapshot(Map<String, dynamic> settings) {

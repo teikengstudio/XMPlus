@@ -9,8 +9,7 @@ const traceExclusions = <String, String>{
   'lib/services/app_log.dart': 'logger internals: prevent trace recursion',
   'lib/services/error_reporting.dart':
       'Sentry transport: prevent trace recursion',
-  'lib/services/windows_sha256.dart':
-      'native worker isolate: traced at MediaHash entry without Flutter/logger state',
+  'lib/services/windows_sha256.dart': 'native worker isolate: traced at MediaHash entry without Flutter/logger state',
 };
 
 // These per-node traversals are covered by storage operation traces. Keep this
@@ -21,12 +20,26 @@ const traceHotspots = <String>{
   'lib/storage/app_storage.dart::AppStorage._validate.closure#3',
   'lib/storage/app_storage.dart::AppStorage._validate.closure#4',
   'lib/storage/app_storage.dart::AppStorage._freezeMap',
-  'lib/storage/app_storage.dart::AppStorage._freezeMap.closure#1',
   'lib/storage/app_storage.dart::AppStorage._freeze',
   'lib/storage/state_journal.dart::_StateJournal.copy',
   'lib/storage/state_journal.dart::_StateJournal.equal',
   'lib/storage/state_journal.dart::_StateJournal.diff',
   'lib/storage/state_journal.dart::_StateJournal.apply',
+  'lib/storage/state_journal.dart::_StateJournal._encodedLength',
+  'lib/storage/state_journal.dart::_DraftMap.new',
+  'lib/storage/state_journal.dart::_DraftMap.operator[]',
+  'lib/storage/state_journal.dart::_DraftMap.operator[]=',
+  'lib/storage/state_journal.dart::_DraftMap.keys.get',
+  'lib/storage/state_journal.dart::_DraftMap.containsKey',
+  'lib/storage/state_journal.dart::_DraftMap.remove',
+  'lib/storage/state_journal.dart::_DraftMap.clear',
+  'lib/storage/state_journal.dart::_DraftList.new',
+  'lib/storage/state_journal.dart::_DraftList.length.get',
+  'lib/storage/state_journal.dart::_DraftList.length.set',
+  'lib/storage/state_journal.dart::_DraftList.operator[]',
+  'lib/storage/state_journal.dart::_DraftList.operator[]=',
+  'lib/storage/state_journal.dart::_DraftList.add',
+  'lib/storage/state_journal.dart::_DraftList.addAll',
 };
 
 /// One source body, shared with the disposable AST instrumenter.

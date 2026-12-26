@@ -288,20 +288,6 @@ class _SubscriptionPagination {
   }
 }
 
-class _SubscriptionMembership {
-  _SubscriptionMembership() {
-    AppLog.instance.trace(
-      'lib/api/xmly_experience.dart::_SubscriptionMembership.new',
-    );
-  }
-
-  final ids = <String>{};
-  final pagination = _SubscriptionPagination();
-  int page = 1;
-  bool complete = false;
-  Future<void>? pending;
-}
-
 /// Lite client surfaces and explicit official subscription/favorite mutations.
 /// No audio admission, billing, history writes, or credential-bearing caches.
 class XmlyExperience {
@@ -309,12 +295,6 @@ class XmlyExperience {
     AppLog.instance.trace("lib/api/xmly_experience.dart::XmlyExperience.new");
   }
   final XmlyClient client;
-  static final _favoriteMembership = Expando<Future<Set<String>>>(
-    'favoriteMembership',
-  );
-  static final _subscriptionMembership = Expando<_SubscriptionMembership>(
-    'subscriptionMembership',
-  );
 
   Future<AlbumSkipRecommendation?> albumSkipRecommendation(
     String albumId,
@@ -467,94 +447,6 @@ class XmlyExperience {
       ),
       showAnchorMore: anchor['isShowMoreButton'] == true,
     );
-  }
-
-  void invalidateLibrary() {
-    AppLog.instance.trace(
-      "lib/api/xmly_experience.dart::XmlyExperience.invalidateLibrary",
-    );
-
-    _favoriteMembership[client] = null;
-    _subscriptionMembership[client] = null;
-  }
-
-  Future<Set<String>> _membership() async {
-    AppLog.instance.trace(
-      "lib/api/xmly_experience.dart::XmlyExperience._membership",
-    );
-
-    _requireAccount();
-    final cache = _favoriteMembership;
-    final pending = cache[client] ??= _loadMembership();
-    try {
-      final ids = await pending;
-      _requireAccount();
-      if (!identical(cache[client], pending)) return await _membership();
-      return ids;
-    } catch (_) {
-      if (identical(cache[client], pending)) cache[client] = null;
-      rethrow;
-    }
-  }
-
-  Future<Set<String>> _loadMembership() async {
-    AppLog.instance.trace(
-      "lib/api/xmly_experience.dart::XmlyExperience._loadMembership",
-    );
-
-    final seen = <String>{};
-    var page = 1;
-    while (page <= xmlyMaxPage) {
-      final result = await _favorites(page: page);
-      final ids = result.items.map((track) {
-        AppLog.instance.trace(
-          'lib/api/xmly_experience.dart::XmlyExperience._loadMembership.closure#1',
-        );
-        return track.id;
-      });
-      final more = result.hasMore;
-      final before = seen.length;
-      seen.addAll(ids);
-      if ((ids.isNotEmpty || more) && seen.length == before) {
-        throw const XmlyException('repeated_page', '列表分页未前进，请刷新后重试');
-      }
-      if (!more) return seen;
-      page = result.page + 1;
-    }
-    throw const XmlyException('page_limit', '列表超出读取范围，无法确认状态');
-  }
-
-  Future<void> _loadSubscriptionPage(_SubscriptionMembership membership) async {
-    AppLog.instance.trace(
-      'lib/api/xmly_experience.dart::XmlyExperience._loadSubscriptionPage',
-    );
-
-    if (membership.page > 10000) {
-      throw membership.pagination.failure(
-        'page_limit',
-        'page_limit',
-        '列表超出读取范围，无法确认状态',
-      );
-    }
-    final result = await _subscriptions(
-      page: membership.page,
-      diagnostics: membership.pagination,
-      seen: membership.ids,
-    );
-    final before = membership.ids.length;
-    for (final item in result.items) {
-      membership.ids.add(item.album.id);
-    }
-    if ((result.items.isNotEmpty || result.hasMore) &&
-        membership.ids.length == before) {
-      throw membership.pagination.failure(
-        'no_progress',
-        'repeated_page',
-        '列表分页未前进，请刷新后重试',
-      );
-    }
-    membership.complete = !result.hasMore;
-    membership.page++;
   }
 
   static const _invalid = XmlyException('invalid_experience', '喜马拉雅返回的列表格式无效');
@@ -813,7 +705,6 @@ class XmlyExperience {
       "lib/api/xmly_experience.dart::XmlyExperience.subscriptions",
     );
 
-    if (page == 1) _subscriptionMembership[client] = null;
     return _subscriptions(page: page, pageSize: pageSize);
   }
 
@@ -881,7 +772,6 @@ class XmlyExperience {
       "lib/api/xmly_experience.dart::XmlyExperience.favorites",
     );
 
-    if (page == 1) _favoriteMembership[client] = null;
     return _favorites(page: page, pageSize: pageSize);
   }
 
@@ -961,9 +851,10 @@ class XmlyExperience {
       "lib/api/xmly_experience.dart::XmlyExperience.isFavorite",
     );
 
-    _requireAccount();
-    final id = 'xmly:${xmlyIdentifier(trackId)}';
-    return (await _membership()).contains(id);
+    final info = await _playpageTrackInfo(trackId);
+    final favorite = info['isLike'];
+    if (favorite is! bool) throw _invalid;
+    return favorite;
   }
 
   Future<bool> isSubscribed(String albumId) async {
@@ -971,24 +862,16 @@ class XmlyExperience {
       "lib/api/xmly_experience.dart::XmlyExperience.isSubscribed",
     );
 
+    _requireAccount();
     final id = xmlyIdentifier(albumId);
-    while (true) {
-      _requireAccount();
-      final membership = _subscriptionMembership[client] ??=
-          _SubscriptionMembership();
-      if (membership.ids.contains(id)) return true;
-      // A partial scan can confirm membership, never absence.
-      if (membership.complete) return false;
-      final pending = membership.pending ??= _loadSubscriptionPage(membership);
-      try {
-        await pending;
-      } catch (_) {
-        _requireAccount();
-        if (identical(_subscriptionMembership[client], membership)) rethrow;
-      } finally {
-        if (identical(membership.pending, pending)) membership.pending = null;
-      }
+    final identity = client.cacheIdentity;
+    final overview = await client.albumOverview(id);
+    if (identity != client.cacheIdentity) {
+      throw const XmlyException('account_changed', '查询期间账号已变更，请重试');
     }
+    final subscribed = xmlyMap(overview['albumData'])['hasFavorite'];
+    if (subscribed is! bool) throw _invalid;
+    return subscribed;
   }
 
   Future<void> setLiked(Track track, {required bool liked}) async {
@@ -1010,13 +893,13 @@ class XmlyExperience {
     );
   }
 
-  Future<({int? likes, int? favorites})> trackCounts(String trackId) async {
+  Future<Map<String, dynamic>> _playpageTrackInfo(String trackId) async {
     AppLog.instance.trace(
-      'lib/api/xmly_experience.dart::XmlyExperience.trackCounts',
+      'lib/api/xmly_experience.dart::XmlyExperience._playpageTrackInfo',
     );
-
     _requireAccount();
     final number = xmlyIdentifier(trackId);
+    final identity = client.cacheIdentity;
     final response = await client.request(
       'GET',
       XmlyClient.mobile,
@@ -1024,11 +907,24 @@ class XmlyExperience {
       query: {'device': 'android', 'trackId': number},
       signed: true,
     );
+    _requireAccount();
+    if (identity != client.cacheIdentity) {
+      throw const XmlyException('account_changed', '查询期间账号已变更，请重试');
+    }
     if (_integer(response['ret']) != 0) throw _invalid;
     final info = xmlyMap(response['trackInfo']);
     if (xmlyIdentifier('${info['trackId'] ?? ''}') != number) {
       throw const XmlyException('id_mismatch', '返回的声音 ID 不匹配');
     }
+    return info;
+  }
+
+  Future<({int? likes, int? favorites})> trackCounts(String trackId) async {
+    AppLog.instance.trace(
+      'lib/api/xmly_experience.dart::XmlyExperience.trackCounts',
+    );
+
+    final info = await _playpageTrackInfo(trackId);
     final likes = info['likes'];
     final favorites = info['likeCount'];
     return (
@@ -1058,17 +954,13 @@ class XmlyExperience {
       _requireAccount();
     }
     final albumId = xmlyIdentifier(album);
-    try {
-      await client.request(
-        'POST',
-        XmlyClient.mobile,
-        favorite ? '/lite-mobile/like/v1/like' : '/lite-mobile/like/v1/dislike',
-        data: {'resourceId': trackId, 'albumId': albumId, 'resourceType': '1'},
-        form: true,
-      );
-    } finally {
-      _favoriteMembership[client] = null;
-    }
+    await client.request(
+      'POST',
+      XmlyClient.mobile,
+      favorite ? '/lite-mobile/like/v1/like' : '/lite-mobile/like/v1/dislike',
+      data: {'resourceId': trackId, 'albumId': albumId, 'resourceType': '1'},
+      form: true,
+    );
   }
 
   Future<void> setSubscribed(String albumId, {required bool subscribed}) async {
@@ -1078,19 +970,15 @@ class XmlyExperience {
 
     _requireAccount();
     final id = xmlyIdentifier(albumId);
-    try {
-      await client.request(
-        'POST',
-        XmlyClient.mobile,
-        subscribed
-            ? '/subscribe/album-subscribe/and/ask-anchor-info'
-            : '/subscribe/album/subscribe/delete',
-        data: {'albumId': id},
-        form: true,
-      );
-    } finally {
-      _subscriptionMembership[client] = null;
-    }
+    await client.request(
+      'POST',
+      XmlyClient.mobile,
+      subscribed
+          ? '/subscribe/album-subscribe/and/ask-anchor-info'
+          : '/subscribe/album/subscribe/delete',
+      data: {'albumId': id},
+      form: true,
+    );
   }
 
   Future<UpdatePage> updates({int? before, int pageSize = 30}) async {

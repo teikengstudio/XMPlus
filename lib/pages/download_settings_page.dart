@@ -51,7 +51,7 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
     super.initState();
     if (Platform.isAndroid) {
       WidgetsBinding.instance.addObserver(this);
-      _readBatteryStatus();
+      unawaited(_readBatteryStatus());
     }
   }
 
@@ -72,7 +72,7 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
     );
 
     if (state != AppLifecycleState.resumed) unawaited(_flushText());
-    if (state == AppLifecycleState.resumed) _readBatteryStatus();
+    if (state == AppLifecycleState.resumed) unawaited(_readBatteryStatus());
   }
 
   Future<void> _readBatteryStatus() {
@@ -181,9 +181,8 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
     AppLog.instance.trace(
       "lib/pages/download_settings_page.dart::_DownloadSettingsPageState._settings.get",
     );
-    return (widget.runtime.storage.state['settings'] as Map)['download']
-            as Map? ??
-        const {};
+    final value = (widget.runtime.storage.state['settings'] as Map)['download'];
+    return value is Map ? value : const {};
   }
 
   void _editText(String key, Object? value) {
@@ -446,9 +445,11 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
     AppLog.instance.trace(
       "lib/pages/download_settings_page.dart::_DownloadSettingsPageState._number",
     );
+    final value = _settings[key];
     return TextFormField(
       key: ValueKey(key),
-      initialValue: '${_settings[key] ?? fallback}',
+      initialValue:
+          '${value is int && value >= minimum && value <= maximum ? value : fallback}',
       keyboardType: TextInputType.number,
       decoration: InputDecoration(
         labelText: title,
@@ -492,7 +493,7 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
 
         final value = int.tryParse(text);
         if (value != null && value >= minimum && value <= maximum)
-          _set(key, value);
+          unawaited(_set(key, value));
       },
     );
   }
@@ -502,6 +503,14 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
     AppLog.instance.trace(
       "lib/pages/download_settings_page.dart::_DownloadSettingsPageState.build",
     );
+    final settings = _settings;
+    final rootDirectory = settings['rootDirectory'];
+    final albumFolders = settings['albumFolders'];
+    final quality = settings['quality'];
+    final filenamePattern = settings['filenamePattern'];
+    final conflict = settings['conflict'];
+    final pauseDownload = settings['pauseDownloadWithPlayback'];
+    final continueDownload = settings['continueDownloadAfterSleep'];
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 720),
@@ -522,7 +531,9 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
             const Text('下载目录'),
             const SizedBox(height: 8),
             SelectableText(
-              _settings['rootDirectory'] as String? ?? '首次下载时使用系统下载目录',
+              rootDirectory is String && rootDirectory.isNotEmpty
+                  ? rootDirectory
+                  : '首次下载时使用系统下载目录',
             ),
             Align(
               alignment: Alignment.centerLeft,
@@ -535,12 +546,12 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('按专辑建立文件夹'),
-              value: _settings['albumFolders'] as bool? ?? true,
+              value: albumFolders is bool ? albumFolders : true,
               onChanged: (value) {
                 AppLog.instance.trace(
                   "lib/pages/download_settings_page.dart::_DownloadSettingsPageState.build.closure#1",
                 );
-                _set('albumFolders', value);
+                unawaited(_set('albumFolders', value));
               },
             ),
             _number('parallelism', '同时下载数量', 3, 1, 6),
@@ -553,7 +564,17 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
             _number('minimumFreeMiB', '最低剩余空间（MiB）', 512, 512, 1048576),
             const SizedBox(height: 16),
             DropdownButtonFormField<String>(
-              initialValue: _settings['quality'] as String? ?? 'auto',
+              initialValue:
+                  const {
+                    'auto',
+                    'm4a_128',
+                    'm4a_64',
+                    'mp3_64',
+                    'mp3_32',
+                    'm4a_24',
+                  }.contains(quality)
+                  ? quality as String
+                  : 'auto',
               isExpanded: true,
               decoration: const InputDecoration(labelText: '音质'),
               items: const [
@@ -569,15 +590,17 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
                   "lib/pages/download_settings_page.dart::_DownloadSettingsPageState.build.closure#2",
                 );
 
-                if (value != null) _set('quality', value);
+                if (value != null) unawaited(_set('quality', value));
               },
             ),
             const SizedBox(height: 16),
             TextFormField(
               key: const ValueKey('filenamePattern'),
               initialValue:
-                  _settings['filenamePattern'] as String? ??
-                  '{index} - {title} [{trackId}]',
+                  filenamePattern is String &&
+                      _filenameError(filenamePattern) == null
+                  ? filenamePattern
+                  : '{index} - {title} [{trackId}]',
               decoration: const InputDecoration(
                 labelText: '文件名格式',
                 helperText: '{index} {title} {trackId} {album} {albumId}',
@@ -609,13 +632,16 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
                 );
 
                 if (_filenameError(value) == null) {
-                  _set('filenamePattern', value);
+                  unawaited(_set('filenamePattern', value));
                 }
               },
             ),
             const SizedBox(height: 16),
             DropdownButtonFormField<String>(
-              initialValue: _settings['conflict'] as String? ?? 'skip',
+              initialValue:
+                  const {'skip', 'overwrite', 'number'}.contains(conflict)
+                  ? conflict as String
+                  : 'skip',
               isExpanded: true,
               decoration: const InputDecoration(labelText: '同名文件'),
               items: const [
@@ -628,30 +654,30 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage>
                   "lib/pages/download_settings_page.dart::_DownloadSettingsPageState.build.closure#6",
                 );
 
-                if (value != null) _set('conflict', value);
+                if (value != null) unawaited(_set('conflict', value));
               },
             ),
             const SizedBox(height: 16),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('暂停播放时同步暂停下载'),
-              value: _settings['pauseDownloadWithPlayback'] as bool? ?? false,
+              value: pauseDownload is bool ? pauseDownload : false,
               onChanged: (value) {
                 AppLog.instance.trace(
                   "lib/pages/download_settings_page.dart::_DownloadSettingsPageState.build.closure#7",
                 );
-                _set('pauseDownloadWithPlayback', value);
+                unawaited(_set('pauseDownloadWithPlayback', value));
               },
             ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('定时结束后继续下载'),
-              value: _settings['continueDownloadAfterSleep'] as bool? ?? false,
+              value: continueDownload is bool ? continueDownload : false,
               onChanged: (value) {
                 AppLog.instance.trace(
                   "lib/pages/download_settings_page.dart::_DownloadSettingsPageState.build.closure#8",
                 );
-                _set('continueDownloadAfterSleep', value);
+                unawaited(_set('continueDownloadAfterSleep', value));
               },
             ),
             const Divider(),

@@ -229,7 +229,7 @@ class _ShellPageState extends State<ShellPage> {
                           } else if (value == 'tray') {
                             widget.onTray?.call();
                           } else {
-                            widget.runtime.requestExit?.call();
+                            unawaited(widget.runtime.requestExit?.call());
                           }
                         },
                         itemBuilder: (_) {

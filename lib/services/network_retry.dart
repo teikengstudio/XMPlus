@@ -79,8 +79,9 @@ bool expectedTransportFailure(Object error) {
   return error is SocketException || error is TimeoutException;
 }
 
-/// Parse the provider's cooldown without a policy-specific upper bound. Values
-/// beyond DateTime's range saturate only at the latest representable deadline.
+/// A single remote response must not suspend the client indefinitely.
+const _maxRetryAfter = Duration(seconds: 60);
+
 Duration? serverRetryAfter(String? value) {
   AppLog.instance.trace("lib/services/network_retry.dart::serverRetryAfter");
 
@@ -88,19 +89,16 @@ Duration? serverRetryAfter(String? value) {
   if (text == null || text.isEmpty) return null;
   final now = DateTime.now().toUtc();
   if (RegExp(r'^[0-9]+$').hasMatch(text)) {
-    final seconds = BigInt.parse(text);
-    final maximum = DateTime.fromMillisecondsSinceEpoch(
-      8640000000000000,
-      isUtc: true,
-    ).difference(now);
-    final micros = seconds * BigInt.from(Duration.microsecondsPerSecond);
-    return micros > BigInt.from(maximum.inMicroseconds)
-        ? maximum
-        : Duration(microseconds: micros.toInt());
+    final seconds = int.tryParse(text);
+    if (seconds == null || seconds > _maxRetryAfter.inSeconds) {
+      return _maxRetryAfter;
+    }
+    return Duration(seconds: seconds);
   }
   try {
     final delay = HttpDate.parse(text).difference(now);
-    return delay.isNegative ? Duration.zero : delay;
+    if (delay.isNegative) return Duration.zero;
+    return delay > _maxRetryAfter ? _maxRetryAfter : delay;
   } on HttpException {
     return null;
   }

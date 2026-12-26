@@ -34,7 +34,15 @@ class Announcement {
     final seen = <String>{};
     final result = <Announcement>[];
     for (final item in feed) {
-      if (item is! Map) continue;
+      if (item is! Map) {
+        AppLog.instance.write(
+          AppLogLevel.warning,
+          'announcements',
+          '公告字段格式无效，已跳过',
+          localOnly: true,
+        );
+        continue;
+      }
       final id = item['id'];
       final mode = item['mode'];
       final title = item['title'] ?? '公告';
@@ -48,12 +56,38 @@ class Announcement {
           markdown is! String ||
           markdown.trim().isEmpty ||
           seconds is! int ||
-          seconds < 0 ||
-          !_matches(current, item['minVersion'], item['maxVersion']) ||
-          !seen.add(id) ||
-          mode == 'once' && read.contains(id))
+          seconds < 0) {
+        AppLog.instance.write(
+          AppLogLevel.warning,
+          'announcements',
+          '公告字段格式无效，已跳过',
+          localOnly: true,
+        );
         continue;
-      result.add(Announcement._(id, title, markdown, seconds, mode == 'once'));
+      }
+      if (!_matches(current, item['minVersion'], item['maxVersion']) ||
+          !seen.add(id) ||
+          mode == 'once' && read.contains(id)) {
+        continue;
+      }
+      // A unit mistake in a remote feed must not lock the startup dialog.
+      if (seconds > 60) {
+        AppLog.instance.write(
+          AppLogLevel.warning,
+          'announcements',
+          '公告阅读等待时间超过上限，已限制为 60 秒',
+          localOnly: true,
+        );
+      }
+      result.add(
+        Announcement._(
+          id,
+          title,
+          markdown,
+          seconds > 60 ? 60 : seconds,
+          mode == 'once',
+        ),
+      );
     }
     return result;
   }
@@ -79,11 +113,29 @@ class Announcement {
     if (current == null) return false;
     if (min != null) {
       final lower = _version(min);
-      if (lower == null || current < lower) return false;
+      if (lower == null) {
+        AppLog.instance.write(
+          AppLogLevel.warning,
+          'announcements',
+          '公告最低版本格式无效，已跳过',
+          localOnly: true,
+        );
+        return false;
+      }
+      if (current < lower) return false;
     }
     if (max == null) return true;
     final upper = _version(max);
-    return upper != null && current <= upper;
+    if (upper == null) {
+      AppLog.instance.write(
+        AppLogLevel.warning,
+        'announcements',
+        '公告最高版本格式无效，已跳过',
+        localOnly: true,
+      );
+      return false;
+    }
+    return current <= upper;
   }
 }
 

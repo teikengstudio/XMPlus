@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../common/widgets/app_icon.dart';
@@ -123,7 +125,7 @@ class _PlaybackModeButtonState extends State<PlaybackModeButton> {
                         AppLog.instance.trace(
                           "lib/pages/playback_mode_control.dart::_PlaybackModeButtonState.build.closure#1.closure#1",
                         );
-                        _select(value);
+                        unawaited(_select(value));
                       },
                 leadingIcon: AppIcon(playbackModeIcon(value), size: 20),
                 trailingIcon: value == mode

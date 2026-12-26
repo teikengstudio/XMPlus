@@ -296,8 +296,8 @@ class MediaKitAudioDriver implements AudioDriver {
     });
   }
 
-  // Serialize Android device/session operations, including disposal. The returned
-  // future still reports command failures; only the queue tail handles its copy.
+  // Serialize device/session operations on every platform, including disposal.
+  // Command failures reach their caller; only the queue tail handles its copy.
   Future<void> _run(
     Future<void> Function() action, {
     required String operation,
@@ -307,7 +307,6 @@ class MediaKitAudioDriver implements AudioDriver {
       "lib/services/audio_driver.dart::MediaKitAudioDriver._run",
     );
 
-    if (!Platform.isAndroid) return _perform(operation, action, arguments);
     final result = _commands.then((_) async {
       AppLog.instance.trace(
         "lib/services/audio_driver.dart::MediaKitAudioDriver._run.closure#1",
@@ -488,7 +487,7 @@ class MediaKitAudioDriver implements AudioDriver {
       if (!_canPlay(intent)) return AudioPlayResult.cancelled;
     }
     await player.play();
-    if (Platform.isAndroid && !_canPlay(intent)) {
+    if (!_canPlay(intent)) {
       await player.pause();
       return AudioPlayResult.cancelled;
     }

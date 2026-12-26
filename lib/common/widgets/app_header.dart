@@ -54,9 +54,19 @@ class AppHeader extends StatelessWidget implements PreferredSizeWidget {
       "lib/common/widgets/app_header.dart::AppHeader.build",
     );
 
+    final headerTitle = showBrand
+        ? Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const AppBrandMark(size: 26),
+              const SizedBox(width: 12),
+              Flexible(child: title),
+            ],
+          )
+        : title;
     if (!usesWindowHeader || !windowControls) {
       return AppBar(
-        title: title,
+        title: headerTitle,
         leading: leading,
         actions: actions,
         automaticallyImplyLeading: automaticallyImplyLeading,
@@ -78,77 +88,68 @@ class AppHeader extends StatelessWidget implements PreferredSizeWidget {
         bottom: false,
         child: SizedBox(
           height: toolbarHeight,
-          child: Row(
-            children: [
-              if (back != null) SizedBox(width: 48, child: back),
-              Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onSecondaryTapUp: (_) {
+          child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onSecondaryTapUp: (_) {
+              AppLog.instance.trace(
+                "lib/common/widgets/app_header.dart::AppHeader.build.closure#1",
+              );
+              unawaited(windowManager.popUpWindowMenu());
+            },
+            onPanStart: (_) {
+              AppLog.instance.trace(
+                "lib/common/widgets/app_header.dart::AppHeader.build.closure#2",
+              );
+              unawaited(windowManager.startDragging());
+            },
+            onDoubleTap: allowMaximize
+                ? () async {
                     AppLog.instance.trace(
-                      "lib/common/widgets/app_header.dart::AppHeader.build.closure#1",
+                      "lib/common/widgets/app_header.dart::AppHeader.build.closure#3",
                     );
-                    windowManager.popUpWindowMenu();
-                  },
-                  onPanStart: (_) {
-                    AppLog.instance.trace(
-                      "lib/common/widgets/app_header.dart::AppHeader.build.closure#2",
-                    );
-                    windowManager.startDragging();
-                  },
-                  onDoubleTap: allowMaximize
-                      ? () async {
-                          AppLog.instance.trace(
-                            "lib/common/widgets/app_header.dart::AppHeader.build.closure#3",
-                          );
-
-                          if (await windowManager.isMaximized()) {
-                            await windowManager.unmaximize();
-                          } else {
-                            await windowManager.maximize();
-                          }
-                        }
-                      : null,
-                  child: SizedBox.expand(
-                    child: Padding(
-                      padding: EdgeInsets.only(
-                        left: back == null ? 20 : 4,
-                        right: 12,
-                      ),
-                      child: Row(
-                        children: [
-                          if (showBrand) ...[
-                            const AppBrandMark(size: 26),
-                            const SizedBox(width: 12),
-                          ],
-                          Expanded(
-                            child: DefaultTextStyle(
-                              style:
-                                  theme.appBarTheme.titleTextStyle ??
-                                  theme.textTheme.titleMedium!,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              child: title,
-                            ),
-                          ),
-                        ],
+                    if (await windowManager.isMaximized()) {
+                      await windowManager.unmaximize();
+                    } else {
+                      await windowManager.maximize();
+                    }
+                  }
+                : null,
+            child: NavigationToolbar(
+              centerMiddle:
+                  centerTitle ?? theme.appBarTheme.centerTitle ?? false,
+              middleSpacing: 16,
+              leading: back == null ? null : SizedBox(width: 48, child: back),
+              middle: DefaultTextStyle(
+                style:
+                    theme.appBarTheme.titleTextStyle ??
+                    theme.textTheme.titleMedium!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                child: headerTitle,
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ...?actions,
+                  const SizedBox(width: 8),
+                  Center(
+                    child: SizedBox(
+                      height: 18,
+                      child: VerticalDivider(
+                        width: 1,
+                        color: colors.outlineVariant,
                       ),
                     ),
                   ),
-                ),
+                  const SizedBox(width: 8),
+                  _WindowControls(
+                    allowMaximize: allowMaximize,
+                    closeTooltip: closeTooltip,
+                  ),
+                ],
               ),
-              ...?actions,
-              const SizedBox(width: 8),
-              SizedBox(
-                height: 18,
-                child: VerticalDivider(width: 1, color: colors.outlineVariant),
-              ),
-              const SizedBox(width: 8),
-              _WindowControls(
-                allowMaximize: allowMaximize,
-                closeTooltip: closeTooltip,
-              ),
-            ],
+            ),
           ),
         ),
       ),

@@ -149,7 +149,16 @@ class AndroidPlatform {
         );
       }
       try {
-        final result = await targetChannel.invokeMethod<T>(method, arguments);
+        final response = targetChannel.invokeMethod<T>(method, arguments);
+        // Do not abandon SAF dialogs or a native copy that still owns its files.
+        final bounded = const {
+          'mediaToolPaths',
+          'availableBytes',
+          'openAudioFile',
+        }.contains(method);
+        final result = await (bounded
+            ? response.timeout(const Duration(seconds: 10))
+            : response);
         if (AppLog.instance.level == AppLogLevel.debug) {
           AppLog.instance.write(
             AppLogLevel.debug,

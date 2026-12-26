@@ -267,12 +267,16 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
     return track.officialPosition ?? 0;
   }
 
-  Future<AlbumPage> _readPage(XmlyClient client, int page) async {
+  Future<AlbumPage> _readPage(
+    XmlyClient client,
+    int page,
+    String albumId,
+  ) async {
     AppLog.instance.trace(
       "lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._readPage",
     );
     final result = await client.album(
-      widget.album.id,
+      albumId,
       page: page,
       pageSize: _pageSize,
       ascending: true,
@@ -282,7 +286,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
     final positions = <int>{};
     final ids = <String>{};
     var previous = first - 1;
-    if (result.album.id != widget.album.id ||
+    if (result.album.id != albumId ||
         result.page != page ||
         result.pageSize != _pageSize ||
         result.total < 0 ||
@@ -291,7 +295,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
     }
     for (final track in result.tracks) {
       final position = _position(track);
-      if (track.albumId != widget.album.id ||
+      if (track.albumId != albumId ||
           track.orderNo != position ||
           position <= previous ||
           position < first ||
@@ -321,7 +325,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
       AppLog.instance.trace(
         "lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._fetchPage.closure#1",
       );
-      return _readPage(client, page);
+      return _readPage(client, page, widget.album.id);
     });
     try {
       final result = await pending;
@@ -347,6 +351,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
                 return ids.contains(track.id);
               });
         })) {
+          _resetCatalogue(result.total);
           throw const XmlyException('catalogue_changed', '专辑声音已变更，请重新选择');
         }
         _pages[page] = result;
@@ -366,9 +371,23 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
       return result;
     } finally {
       if (epoch == _epoch && identical(_requests[page], pending)) {
-        _requests.remove(page);
+        unawaited(_requests.remove(page));
       }
     }
+  }
+
+  void _resetCatalogue(int total) {
+    AppLog.instance.trace(
+      'lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._resetCatalogue',
+    );
+    setState(() {
+      AppLog.instance.trace(
+        'lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._resetCatalogue.closure#1',
+      );
+      _bind();
+      _total = total;
+      _error = '专辑声音已变更，请重新选择';
+    });
   }
 
   Future<void> _loadPage(int page, {bool keepError = false}) async {
@@ -867,6 +886,10 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
             _selected.isEmpty))
       return;
     final identity = _identity, epoch = _epoch, total = _total;
+    final runtime = widget.runtime,
+        albumId = widget.album.id,
+        client = _client!;
+    final loadedPages = Map<int, AlbumPage>.of(_pages);
     final groups = _selectedGroups.toSet();
     final exclusions = _excludedPositions.toSet();
     final individuals = Map<String, Track>.of(_selected);
@@ -882,8 +905,8 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
       if (wholeAlbum) {
         await requestAlbumDownloads(
           context,
-          widget.runtime,
-          widget.album.id,
+          runtime,
+          albumId,
           accountIdentity: identity,
         );
       } else {
@@ -903,9 +926,11 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
               };
         final orderedPages = pages.toList()..sort();
         for (final page in orderedPages) {
-          final result = await _fetchPage(page);
-          if (!mounted || epoch != _epoch) return;
+          final result =
+              loadedPages[page] ?? await _readPage(client, page, albumId);
+          if (mounted && epoch != _epoch) throw const DownloadStopped();
           if (result.total != total) {
+            if (mounted) _resetCatalogue(result.total);
             throw const XmlyException('catalogue_changed', '专辑声音已变更，请重新选择');
           }
           tracks.addAll(
@@ -941,7 +966,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
                 }))) {
           throw const XmlyException('range_not_found', '部分声音序号不存在，请刷新后重试');
         }
-        if (!mounted || epoch != _epoch) return;
+        if (mounted && epoch != _epoch) throw const DownloadStopped();
         tracks.sort((a, b) {
           AppLog.instance.trace(
             "lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._download.closure#5",
@@ -952,7 +977,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
         // existing admission flow; catalogue flags are not authority.
         await requestDownloads(
           context,
-          widget.runtime,
+          runtime,
           tracks,
           accountIdentity: identity,
         );
@@ -974,8 +999,9 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
         _refreshTasks();
       });
     } catch (error, stack) {
-      if (!mounted || epoch != _epoch) return;
+      if (error is DownloadStopped) return;
       _record(error, stack);
+      if (!mounted || epoch != _epoch) return;
       setState(() {
         AppLog.instance.trace(
           "lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._download.closure#7",
@@ -1294,7 +1320,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
                             AppLog.instance.trace(
                               "lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._group.closure#4",
                             );
-                            _loadGroup(start);
+                            unawaited(_loadGroup(start));
                           },
                     child: const Text('重试'),
                   ),
@@ -1347,7 +1373,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
                         AppLog.instance.trace(
                           "lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._rangeGrid.closure#1.closure#1.closure#1",
                         );
-                        _loadPage(page);
+                        unawaited(_loadPage(page));
                       },
                 style: TextButton.styleFrom(
                   foregroundColor: active
@@ -1410,7 +1436,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
                         AppLog.instance.trace(
                           "lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._footer.closure#1",
                         );
-                        _download(wholeAlbum: true);
+                        unawaited(_download(wholeAlbum: true));
                       },
                 child: const Text('下载整个专辑', textAlign: TextAlign.center),
               )
@@ -1432,7 +1458,7 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
                             AppLog.instance.trace(
                               "lib/pages/album_bulk_download_page.dart::_AlbumBulkDownloadPageState._footer.closure#2",
                             );
-                            _download(wholeAlbum: true);
+                            unawaited(_download(wholeAlbum: true));
                           },
                     child: const Text('下载整个专辑'),
                   ),
@@ -1541,9 +1567,9 @@ class _AlbumBulkDownloadPageState extends State<AlbumBulkDownloadPage> {
                         return _bind();
                       });
                     } else if (_retryBefore != null) {
-                      _loadAdjacent(_retryBefore!, retry: true);
+                      unawaited(_loadAdjacent(_retryBefore!, retry: true));
                     } else {
-                      _loadPage(_page);
+                      unawaited(_loadPage(_page));
                     }
                   },
             child: const Text('重试'),

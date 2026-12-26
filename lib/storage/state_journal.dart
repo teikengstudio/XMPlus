@@ -3,7 +3,8 @@ part of 'app_storage.dart';
 /// The snapshot is a checkpoint; only flushed, checked journal frames commit.
 /// A checkpoint is installed before retiring any of its journal records.
 class _StateJournal {
-  _StateJournal(this.directory, this.revision, this.hasSnapshot) {
+  _StateJournal(this.directory, this.revision, this.hasSnapshot)
+    : _needsCheckpoint = hasSnapshot && revision == 0 {
     AppLog.instance.trace('lib/storage/state_journal.dart::_StateJournal.new');
   }
 
@@ -16,8 +17,11 @@ class _StateJournal {
   final String directory;
   int revision;
   bool hasSnapshot;
+  bool _needsCheckpoint;
   int _length = 0, _records = 0;
   bool _failed = false;
+  bool _retirementPending = false;
+  int _checkpointRetryBytes = 0, _checkpointRetryRecords = 0;
 
   static Future<(Map<String, dynamic>, int)> readSnapshot(File file) async {
     AppLog.instance.trace(
@@ -118,7 +122,6 @@ class _StateJournal {
 
   Future<void> commit(
     Map<String, dynamic> next,
-    List<int> bytes,
     List<List<dynamic>> changes,
   ) async {
     AppLog.instance.trace(
@@ -136,14 +139,26 @@ class _StateJournal {
       ..add(ascii.encode('${sha256.convert(prefix)}\n'))
       ..add(payload)
       ..addByte(10);
+    final journalFile = File(p.join(directory, 'state.journal'));
+    if (_retirementPending) {
+      try {
+        await _retireJournal();
+      } catch (_) {
+        // Only covered records may be retired. Once a new frame is appended,
+        // wait until the next normal checkpoint before trying cleanup again.
+        _length = await journalFile.length();
+        _retirementPending = false;
+      }
+    }
     if (!hasSnapshot ||
-        _length + frame.length > maxJournalBytes ||
-        _records >= maxJournalRecords) {
-      await _checkpoint(next, bytes, nextRevision);
+        revision == 0 ||
+        _needsCheckpoint ||
+        _length + frame.length > maxJournalBytes + _checkpointRetryBytes ||
+        _records >= maxJournalRecords + _checkpointRetryRecords) {
+      await _checkpoint(next, utf8.encode(jsonEncode(next)), nextRevision);
       return;
     }
-    final output = await File(p.join(directory, 'state.journal'))
-        .open(mode: FileMode.append);
+    final output = await journalFile.open(mode: FileMode.append);
     try {
       if (await output.length() != _length)
         throw const FormatException('Journal changed while locked');
@@ -223,20 +238,12 @@ class _StateJournal {
       );
       revision = nextRevision;
       hasSnapshot = true;
+      _needsCheckpoint = false;
       if (_length == 0) return;
-      // The checkpoint now contains this transaction. Failure to retire its
-      // old records is harmless: recovery verifies and skips those revisions.
+      // A checkpoint is durable even if retiring its covered journal fails.
+      _retirementPending = true;
       try {
-        final journal = await File(p.join(directory, 'state.journal'))
-            .open(mode: FileMode.append);
-        try {
-          await journal.truncate(0);
-          await journal.flush();
-          _length = 0;
-          _records = 0;
-        } finally {
-          await journal.close();
-        }
+        await _retireJournal();
       } catch (error, stack) {
         AppLog.instance.write(
           AppLogLevel.warning,
@@ -245,10 +252,18 @@ class _StateJournal {
           error: error,
           stackTrace: stack,
         );
-        // A failed truncate may have taken effect. Never let cleanup turn a
-        // committed checkpoint into a reported failed transaction.
         try {
           _length = await File(p.join(directory, 'state.journal')).length();
+          _checkpointRetryBytes = _length;
+          _checkpointRetryRecords = _records;
+          // Keep at most two normal journal intervals if cleanup remains
+          // unavailable. The current checkpoint is already durable; require
+          // reopening before accepting further writes rather than growing
+          // the journal or rewriting the full snapshot on every transaction.
+          if (_length >= maxJournalBytes * 2 ||
+              _records >= maxJournalRecords * 2) {
+            _failed = true;
+          }
         } catch (_) {
           _failed = true;
         }
@@ -268,19 +283,70 @@ class _StateJournal {
     }
   }
 
+  Future<void> _retireJournal() async {
+    AppLog.instance.trace(
+      'lib/storage/state_journal.dart::_StateJournal._retireJournal',
+    );
+    final journal = await File(p.join(directory, 'state.journal'))
+        .open(mode: FileMode.append);
+    try {
+      await journal.truncate(0);
+      await journal.flush();
+      _length = 0;
+      _records = 0;
+      _retirementPending = false;
+      _checkpointRetryBytes = 0;
+      _checkpointRetryRecords = 0;
+    } finally {
+      await journal.close();
+    }
+  }
+
+  Future<void> removeTemporaryFiles() async {
+    AppLog.instance.trace(
+      'lib/storage/state_journal.dart::_StateJournal.removeTemporaryFiles',
+    );
+    final pattern = RegExp(
+      r'^state\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$',
+    );
+    try {
+      await for (final entry in Directory(directory).list()) {
+        if (entry is File && pattern.hasMatch(p.basename(entry.path))) {
+          try {
+            await entry.delete();
+          } on FileSystemException catch (error, stack) {
+            AppLog.instance.write(
+              AppLogLevel.warning,
+              'storage',
+              'Removing profile temporary file failed',
+              error: error,
+              stackTrace: stack,
+            );
+          }
+        }
+      }
+    } on FileSystemException catch (error, stack) {
+      AppLog.instance.write(
+        AppLogLevel.warning,
+        'storage',
+        'Removing profile temporary file failed',
+        error: error,
+        stackTrace: stack,
+      );
+    }
+  }
+
   static Object? copy(Object? value) {
     // Trace-exempt hot path: one invocation per persisted value.
-    if (value is Map)
-      return <String, dynamic>{
-        for (final entry in value.entries)
-          entry.key as String: copy(entry.value),
-      };
-    if (value is List) return [for (final item in value) copy(item)];
+    if (value is _DraftMap || value is _DraftList) return value;
+    if (value is Map<String, dynamic>) return _DraftMap(value);
+    if (value is List) return _DraftList(value);
     return value;
   }
 
   static bool equal(Object? a, Object? b) {
     // Trace-exempt hot path: ordered JSON comparison during list splice diff.
+    if (identical(a, b)) return true;
     if (a is Map && b is Map) {
       if (a.length != b.length) return false;
       final keys = b.keys.iterator;
@@ -302,29 +368,37 @@ class _StateJournal {
     return a == b && a.runtimeType == b.runtimeType;
   }
 
-  static void diff(
+  static int diff(
     Object? before,
     Object? after,
     List<dynamic> path,
     List<List<dynamic>> changes,
   ) {
     // Trace-exempt hot path: one invocation per compared persisted value.
+    if (identical(before, after)) return 0;
+    var delta = 0;
     if (before is Map && after is Map) {
       for (final key in before.keys) {
-        if (!after.containsKey(key))
+        if (!after.containsKey(key)) {
           changes.add([
             'delete',
             [...path, key],
           ]);
+          delta -= _encodedLength(key) + 1 + _encodedLength(before[key]);
+        }
       }
       for (final entry in after.entries) {
         final child = [...path, entry.key];
         if (!before.containsKey(entry.key)) {
           changes.add(['set', child, entry.value]);
+          delta += _encodedLength(entry.key) + 1 + _encodedLength(entry.value);
         } else {
-          diff(before[entry.key], entry.value, child, changes);
+          delta += diff(before[entry.key], entry.value, child, changes);
         }
       }
+      delta +=
+          (after.isEmpty ? 0 : after.length - 1) -
+          (before.isEmpty ? 0 : before.length - 1);
       // Map order is observable (progress eviction uses keys.first). Account
       // for removal/reinsertion even if all values remain identical.
       final natural = [
@@ -346,7 +420,7 @@ class _StateJournal {
     } else if (before is List && after is List) {
       if (before.length == after.length) {
         for (var i = 0; i < before.length; i++) {
-          diff(before[i], after[i], [...path, i], changes);
+          delta += diff(before[i], after[i], [...path, i], changes);
         }
       } else {
         var start = 0, end = 0;
@@ -370,10 +444,26 @@ class _StateJournal {
           before.length - start - end,
           after.sublist(start, after.length - end),
         ]);
+        for (var i = start; i < before.length - end; i++) {
+          delta -= _encodedLength(before[i]);
+        }
+        for (var i = start; i < after.length - end; i++) {
+          delta += _encodedLength(after[i]);
+        }
+        delta +=
+            (after.isEmpty ? 0 : after.length - 1) -
+            (before.isEmpty ? 0 : before.length - 1);
       }
     } else if (!equal(before, after)) {
       changes.add(['set', path, after]);
+      delta += _encodedLength(after) - _encodedLength(before);
     }
+    return delta;
+  }
+
+  static int _encodedLength(Object? value) {
+    // Trace-exempt hot path: only changed values are encoded for size accounting.
+    return utf8.encode(jsonEncode(value)).length;
   }
 
   static void apply(Map<String, dynamic> state, List changes) {
@@ -437,5 +527,87 @@ class _StateJournal {
           throw const FormatException('Journal opcode');
       }
     }
+  }
+}
+
+/// Transaction views isolate existing frozen containers on first access.
+/// Newly assigned values keep ordinary aliasing until commit freezes them.
+class _DraftMap extends MapBase<String, dynamic> {
+  _DraftMap(this._base) : _values = Map<String, dynamic>.of(_base);
+
+  final Map<String, dynamic> _base;
+  final Map<String, dynamic> _values;
+
+  @override
+  dynamic operator [](Object? key) {
+    final value = _values[key];
+    if (key is String &&
+        _values.containsKey(key) &&
+        identical(value, _base[key])) {
+      return _values[key] = _StateJournal.copy(value);
+    }
+    return value;
+  }
+
+  @override
+  void operator []=(String key, dynamic value) {
+    _values[key] = value;
+  }
+
+  @override
+  Iterable<String> get keys => _values.keys;
+
+  @override
+  bool containsKey(Object? key) => _values.containsKey(key);
+
+  @override
+  dynamic remove(Object? key) {
+    final value = this[key];
+    _values.remove(key);
+    return value;
+  }
+
+  @override
+  void clear() {
+    _values.clear();
+  }
+}
+
+class _DraftList extends ListBase<dynamic> {
+  _DraftList(this._base) : _values = List<dynamic>.of(_base);
+
+  final List _base;
+  final List<dynamic> _values;
+
+  @override
+  int get length => _values.length;
+
+  @override
+  set length(int value) {
+    _values.length = value;
+  }
+
+  @override
+  dynamic operator [](int index) {
+    final value = _values[index];
+    if (index < _base.length && identical(value, _base[index])) {
+      return _values[index] = _StateJournal.copy(value);
+    }
+    return value;
+  }
+
+  @override
+  void operator []=(int index, dynamic value) {
+    _values[index] = value;
+  }
+
+  @override
+  void add(dynamic value) {
+    _values.add(value);
+  }
+
+  @override
+  void addAll(Iterable<dynamic> values) {
+    _values.addAll(values);
   }
 }

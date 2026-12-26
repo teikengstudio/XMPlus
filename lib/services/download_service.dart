@@ -346,6 +346,8 @@ class DownloadService {
   final Map<String, Lock> _admissionOrder = {};
   final StreamController<void> _changes = StreamController<void>.broadcast();
   final Map<String, DownloadTask> _tasks = {};
+  final Map<String, int> _persistedIndices = {};
+  Timer? _progressNotification;
   final Map<String, ({DownloadControl control, Future<void> done})> _workers =
       {};
   final Map<String, int> _stopping = {};
@@ -408,7 +410,6 @@ class DownloadService {
             item = item.copyWith(
               state: DownloadState.paused,
               bytesPerSecond: 0,
-              retryAt: null,
               processingFailed:
                   item.processingFailed ||
                   item.state == DownloadState.processing,
@@ -423,9 +424,19 @@ class DownloadService {
         for (final value
             in storage.state['downloadAlbums'] as List? ?? const []) {
           final job = DownloadAlbumJob.fromJson(value as Map);
-          if (job.state != 'completed' && job.state != 'cancelled')
-            job.state = 'paused';
           job.taskIds = job.taskIds.where(restored.containsKey).toList();
+          if (job.state == 'cancelled' ||
+              job.state == 'completed' &&
+                  job.taskIds.every((id) {
+                    AppLog.instance.trace(
+                      'lib/services/download_service.dart::DownloadService.load.closure#1.closure#1',
+                    );
+                    return restored[id]!.state == DownloadState.completed ||
+                        restored[id]!.state == DownloadState.cancelled;
+                  })) {
+            continue;
+          }
+          job.state = 'paused';
           final existing = _unfinishedAlbum(
             job.albumId,
             job.accountIdentity,
@@ -433,9 +444,7 @@ class DownloadService {
             job.settings,
             source: restoredAlbums.values,
           );
-          if (existing == null ||
-              job.state == 'completed' ||
-              job.state == 'cancelled') {
+          if (existing == null) {
             restoredAlbums[job.id] = job;
           } else {
             // Keep every child/receipt identity and every observed track,
@@ -880,20 +889,52 @@ class DownloadService {
         );
       }
       if (job.state == 'completed' || job.state == 'cancelled') return;
-      _albumRechecks.add(id);
-      job.state = 'running';
-      job.error = null;
-      await _updates.synchronized(() {
+      await Future.wait([
+        for (final taskId in job.taskIds)
+          if (_workers[taskId] case final worker?)
+            if (worker.control.paused || worker.control.cancelled) worker.done,
+      ]);
+      await _updates.synchronized(() async {
         AppLog.instance.trace(
           "lib/services/download_service.dart::DownloadService.resumeAlbum.closure#1.closure#1",
         );
-        return _save(_tasks);
+        final nextJob = DownloadAlbumJob.fromJson(job.toJson())
+          ..state = 'running'
+          ..error = null;
+        final next = Map<String, DownloadTask>.from(_tasks);
+        final resumed = <DownloadTask>[];
+        for (final taskId in job.taskIds) {
+          final item = task(taskId);
+          if ((item.state == DownloadState.paused ||
+                  item.state == DownloadState.failed) &&
+              (item.processingFailed ||
+                  item.userConfirmed && !item.needsConfirmation)) {
+            next[taskId] = item.copyWith(
+              outputMissing: false,
+              outputDeleted: false,
+              state: DownloadState.queued,
+              error: null,
+              attemptedAccounts: const [],
+            );
+            resumed.add(next[taskId]!);
+          }
+        }
+        await _save(
+          next,
+          albums: [
+            for (final current in _albums.values)
+              if (current.id != id) current,
+            nextJob,
+          ],
+        );
+        for (final item in resumed) {
+          _automaticGuards.remove(item.id);
+          _state(item, previous: _tasks[item.id]);
+          _tasks[item.id] = item;
+        }
+        _albums[id] = nextJob;
+        _albumRechecks.add(id);
       });
-      for (final taskId in job.taskIds) {
-        final item = task(taskId);
-        if (item.state == DownloadState.paused && !item.needsConfirmation)
-          await _resume(taskId);
-      }
       _suspended = false;
       _notify();
       _pump();
@@ -925,7 +966,7 @@ class DownloadService {
             "lib/services/download_service.dart::DownloadService._pumpAlbums.closure#2",
           );
 
-          _albumWorkers.remove(job.id);
+          unawaited(_albumWorkers.remove(job.id));
           done.complete();
           _pump();
         }),
@@ -969,17 +1010,56 @@ class DownloadService {
           return;
         }
         if (job.page * xmlyAlbumPageSize >= job.total) {
-          job.state = 'completed';
-          await _updates.synchronized(() {
+          await _updates.synchronized(() async {
             AppLog.instance.trace(
               "lib/services/download_service.dart::DownloadService._advanceAlbum.closure#1.closure#1",
             );
-            return _save(_tasks);
+            await checkpoint();
+            final children = [for (final id in job.taskIds) task(id)];
+            final failed = children.any((item) {
+              AppLog.instance.trace(
+                'lib/services/download_service.dart::DownloadService._advanceAlbum.closure#1.closure#1.closure#1',
+              );
+              return item.state == DownloadState.failed ||
+                  item.needsConfirmation;
+            });
+            final paused = children.any((item) {
+              AppLog.instance.trace(
+                'lib/services/download_service.dart::DownloadService._advanceAlbum.closure#1.closure#1.closure#2',
+              );
+              return item.state == DownloadState.paused;
+            });
+            final next = DownloadAlbumJob.fromJson(job.toJson())
+              ..state = failed
+                  ? 'failed'
+                  : paused
+                  ? 'paused'
+                  : 'completed'
+              ..error = failed
+                  ? '部分声音下载失败，请重试'
+                  : paused
+                  ? '部分声音已暂停，请继续'
+                  : null;
+            await _save(
+              _tasks,
+              albums: [
+                for (final current in _albums.values)
+                  if (current.id != job.id) current,
+                next,
+              ],
+            );
+            if (!allowed()) return;
+            if (next.state == 'completed') {
+              _albums.remove(job.id);
+              _albumRechecks.remove(job.id);
+            } else {
+              _albums[job.id] = next;
+            }
+            for (final id in job.taskIds) {
+              _automaticGuards.remove(id);
+            }
+            _notify();
           });
-          for (final id in job.taskIds) {
-            _automaticGuards.remove(id);
-          }
-          _notify();
           return;
         }
         AlbumPage page;
@@ -1555,30 +1635,33 @@ class DownloadService {
       entered = true;
       return read(client);
     });
-    admission.then(
-      (value) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._previewAccount.closure#2",
-        );
+    unawaited(
+      admission.then(
+        (value) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._previewAccount.closure#2",
+          );
 
-        if (!result.isCompleted) result.complete(value);
-      },
-      onError: (Object error, StackTrace stack) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._previewAccount.closure#3",
-        );
+          if (!result.isCompleted) result.complete(value);
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._previewAccount.closure#3",
+          );
 
-        if (!result.isCompleted) result.completeError(error, stack);
-      },
+          if (!result.isCompleted) result.completeError(error, stack);
+        },
+      ),
     );
-    cancelled.then((_) {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._previewAccount.closure#4",
-      );
-
-      if (!entered && !result.isCompleted)
-        result.completeError(const DownloadStopped());
-    });
+    unawaited(
+      cancelled.then((_) {
+        AppLog.instance.trace(
+          "lib/services/download_service.dart::DownloadService._previewAccount.closure#4",
+        );
+        if (!entered && !result.isCompleted)
+          result.completeError(const DownloadStopped());
+      }),
+    );
     return result.future;
   }
 
@@ -1846,8 +1929,6 @@ class DownloadService {
               errorCode: item._failure is XmlyException
                   ? item._failure.code
                   : null,
-              retryAt: null,
-              retryCount: 0,
             );
             next[existing.id] = resumed;
             admitted.add(resumed);
@@ -1897,11 +1978,16 @@ class DownloadService {
             }).toList();
             state['downloadAlbums'] = [
               for (final job in _albums.values)
-                if (job.id != album?.id) job.toJson(),
+                if (job.id != album?.id &&
+                    job.state != 'completed' &&
+                    job.state != 'cancelled')
+                  job.toJson(),
               if (album != null) album.toJson(),
             ];
           });
         });
+        _indexPersistedTasks(next.keys);
+        _retireAlbums();
         batch._enqueued = true;
         if (allowed != null) {
           for (final task in admitted) {
@@ -2189,7 +2275,6 @@ class DownloadService {
                   _tasks[id] = item.copyWith(
                     state: DownloadState.paused,
                     bytesPerSecond: 0,
-                    retryAt: null,
                     processingFailed:
                         item.processingFailed ||
                         item.state == DownloadState.processing,
@@ -2235,7 +2320,6 @@ class DownloadService {
             stopped[id] = item.copyWith(
               state: state,
               bytesPerSecond: 0,
-              retryAt: null,
               processingFailed:
                   item.processingFailed ||
                   item.state == DownloadState.processing,
@@ -2301,7 +2385,6 @@ class DownloadService {
       state: DownloadState.failed,
       error: '下载文件已删除或丢失，请重试获取',
       bytesPerSecond: 0,
-      retryAt: null,
       processingFailed: false,
       outputMissing: true,
       outputDeleted: false,
@@ -2349,7 +2432,6 @@ class DownloadService {
               error: null,
               warning: '音频已主动删除，可重新下载',
               bytesPerSecond: 0,
-              retryAt: null,
               processingFailed: false,
               outputMissing: true,
               outputDeleted: true,
@@ -2466,8 +2548,6 @@ class DownloadService {
         outputDeleted: false,
         state: DownloadState.queued,
         error: null,
-        retryAt: null,
-        retryCount: 0,
         attemptedAccounts: const [],
       );
     });
@@ -2638,7 +2718,6 @@ class DownloadService {
         receivedBytes: 0,
         totalBytes: null,
         bytesPerSecond: 0,
-        retryAt: null,
         finalPath: null,
       );
     });
@@ -2708,7 +2787,6 @@ class DownloadService {
           next[item.id] = item.copyWith(
             state: DownloadState.paused,
             bytesPerSecond: 0,
-            retryAt: null,
             processingFailed:
                 item.processingFailed || item.state == DownloadState.processing,
           );
@@ -2772,43 +2850,46 @@ class DownloadService {
             })
             .toList(),
       );
-      for (final item in tasks.where((item) {
+      await _updates.synchronized(() async {
         AppLog.instance.trace(
           "lib/services/download_service.dart::DownloadService.resumeAll.closure#1.closure#3",
         );
-        return item.state == DownloadState.paused &&
-            (item.processingFailed ||
-                item.userConfirmed && !item.needsConfirmation);
-      })) {
-        _automaticGuards.remove(item.id);
-        await _change(item.id, (value) {
-          AppLog.instance.trace(
-            "lib/services/download_service.dart::DownloadService.resumeAll.closure#1.closure#4",
-          );
-          return value.copyWith(
+        final next = Map<String, DownloadTask>.from(_tasks);
+        final resumed = <DownloadTask>[];
+        for (final item in _tasks.values) {
+          if (item.state != DownloadState.paused ||
+              !(item.processingFailed ||
+                  item.userConfirmed && !item.needsConfirmation))
+            continue;
+          final value = item.copyWith(
             outputMissing: false,
             outputDeleted: false,
             state: DownloadState.queued,
             error: null,
-            retryAt: null,
-            retryCount: 0,
             attemptedAccounts: const [],
           );
-        });
-      }
-      _suspended = false;
-      for (final job in _albums.values) {
-        if (job.state == 'paused') {
-          _albumRechecks.add(job.id);
-          job.state = 'running';
+          next[item.id] = value;
+          resumed.add(value);
         }
-      }
-      await _updates.synchronized(() {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService.resumeAll.closure#1.closure#5",
-        );
-        return _save(_tasks);
+        final jobs = [
+          for (final job in _albums.values)
+            if (job.state == 'paused')
+              DownloadAlbumJob.fromJson(job.toJson())..state = 'running'
+            else
+              job,
+        ];
+        await _save(next, albums: jobs);
+        for (final item in resumed) {
+          _automaticGuards.remove(item.id);
+          _state(item, previous: _tasks[item.id]);
+          _tasks[item.id] = item;
+        }
+        for (final job in jobs) {
+          if (_albums[job.id]?.state == 'paused') _albumRechecks.add(job.id);
+          _albums[job.id] = job;
+        }
       });
+      _suspended = false;
       _pump();
     });
   }
@@ -2904,7 +2985,7 @@ class DownloadService {
             totalBytes: total,
             bytesPerSecond: rate,
           );
-          _notify();
+          _notifyProgress();
         },
         () {
           AppLog.instance.trace(
@@ -3003,7 +3084,6 @@ class DownloadService {
                     );
                     return item.copyWith(
                       state: DownloadState.downloading,
-                      retryAt: null,
                       error: null,
                     );
                   });
@@ -3037,7 +3117,6 @@ class DownloadService {
                   processingFailed: false,
                   outputMissing: false,
                   outputDeleted: false,
-                  retryAt: null,
                 );
               });
             });
@@ -3104,7 +3183,6 @@ class DownloadService {
                     processingFailed:
                         item.processingFailed ||
                         item.state == DownloadState.processing,
-                    retryAt: null,
                   );
           });
         } catch (cleanupError, cleanupStack) {
@@ -3225,30 +3303,34 @@ class DownloadService {
           await _checkRoot(task(id).rootDirectory, task(id).settings);
           return _admit(id, control);
         });
-    admission.then(
-      (audio) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#2",
-        );
+    unawaited(
+      admission.then(
+        (audio) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#2",
+          );
 
-        if (!result.isCompleted) result.complete(audio);
-      },
-      onError: (Object error, StackTrace stack) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#3",
-        );
+          if (!result.isCompleted) result.complete(audio);
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#3",
+          );
 
-        if (!result.isCompleted) result.completeError(error, stack);
-      },
+          if (!result.isCompleted) result.completeError(error, stack);
+        },
+      ),
     );
-    control.stopped.then((_) {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#4",
-      );
+    unawaited(
+      control.stopped.then((_) {
+        AppLog.instance.trace(
+          "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#4",
+        );
 
-      if (!entered && !result.isCompleted)
-        result.completeError(const DownloadStopped());
-    });
+        if (!entered && !result.isCompleted)
+          result.completeError(const DownloadStopped());
+      }),
+    );
     return result.future;
   }
 
@@ -3473,30 +3555,34 @@ class DownloadService {
       entered = true;
       return authorize(client);
     });
-    admission.then(
-      (audio) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._admit.closure#3",
-        );
+    unawaited(
+      admission.then(
+        (audio) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._admit.closure#3",
+          );
 
-        if (!result.isCompleted) result.complete(audio);
-      },
-      onError: (Object error, StackTrace stack) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._admit.closure#4",
-        );
+          if (!result.isCompleted) result.complete(audio);
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._admit.closure#4",
+          );
 
-        if (!result.isCompleted) result.completeError(error, stack);
-      },
+          if (!result.isCompleted) result.completeError(error, stack);
+        },
+      ),
     );
-    control._stopped.future.then((_) {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._admit.closure#5",
-      );
+    unawaited(
+      control._stopped.future.then((_) {
+        AppLog.instance.trace(
+          "lib/services/download_service.dart::DownloadService._admit.closure#5",
+        );
 
-      if (!entered && !result.isCompleted)
-        result.completeError(const DownloadStopped());
-    });
+        if (!entered && !result.isCompleted)
+          result.completeError(const DownloadStopped());
+      }),
+    );
     return result.future;
   }
 
@@ -3509,12 +3595,23 @@ class DownloadService {
         "lib/services/download_service.dart::DownloadService._change.closure#1",
       );
 
-      final next = Map<String, DownloadTask>.from(_tasks);
       final previous = task(id);
-      next[id] = change(previous);
-      await _save(next);
-      _state(next[id]!, previous: previous);
-      _tasks[id] = next[id]!;
+      final next = change(previous);
+      if (identical(next, previous)) return;
+      final index = _persistedIndices[id]!;
+      await _retry(storage.state['settings'] as Map, () {
+        AppLog.instance.trace(
+          'lib/services/download_service.dart::DownloadService._change.closure#1.closure#1',
+        );
+        return storage.transaction((state) {
+          AppLog.instance.trace(
+            'lib/services/download_service.dart::DownloadService._change.closure#1.closure#1.closure#1',
+          );
+          (state['downloads'] as List)[index] = next.toJson();
+        });
+      });
+      _state(next, previous: previous);
+      _tasks[id] = next;
       _notify();
     });
   }
@@ -3524,11 +3621,11 @@ class DownloadService {
     List<DownloadTask> removedTasks = const [],
     bool cancelPending = false,
     Iterable<DownloadAlbumJob>? albums,
-  }) {
+  }) async {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService._save",
     );
-    return _retry(storage.state['settings'] as Map, () {
+    await _retry(storage.state['settings'] as Map, () {
       AppLog.instance.trace(
         'lib/services/download_service.dart::DownloadService._save.closure#1',
       );
@@ -3543,12 +3640,11 @@ class DownloadService {
           );
           return item.toJson();
         }).toList();
-        state['downloadAlbums'] = (albums ?? _albums.values).map((job) {
-          AppLog.instance.trace(
-            "lib/services/download_service.dart::DownloadService._save.closure#1.closure#1.closure#2",
-          );
-          return job.toJson();
-        }).toList();
+        state['downloadAlbums'] = [
+          for (final job in albums ?? _albums.values)
+            if (job.state != 'completed' && job.state != 'cancelled')
+              job.toJson(),
+        ];
         if (removedTasks.isEmpty && !cancelPending) return;
         final subscriptions = (state['settings'] as Map)['autoDownloads'];
         if (subscriptions is! Map) return;
@@ -3574,13 +3670,40 @@ class DownloadService {
             }.toList();
             record['pending'] = pending.where((item) {
               AppLog.instance.trace(
-                "lib/services/download_service.dart::DownloadService._save.closure#1.closure#1.closure#3",
+                'lib/services/download_service.dart::DownloadService._save.closure#1.closure#1.closure#2',
               );
               return item is! Map || !retired.contains(item['id']);
             }).toList();
           }
         }
       });
+    });
+    _indexPersistedTasks(values.keys);
+    _retireAlbums();
+  }
+
+  void _indexPersistedTasks(Iterable<String> ids) {
+    AppLog.instance.trace(
+      'lib/services/download_service.dart::DownloadService._indexPersistedTasks',
+    );
+    _persistedIndices.clear();
+    var index = 0;
+    for (final id in ids) {
+      _persistedIndices[id] = index++;
+    }
+  }
+
+  void _retireAlbums() {
+    AppLog.instance.trace(
+      'lib/services/download_service.dart::DownloadService._retireAlbums',
+    );
+    _albums.removeWhere((id, job) {
+      AppLog.instance.trace(
+        'lib/services/download_service.dart::DownloadService._retireAlbums.closure#1',
+      );
+      if (job.state != 'completed' && job.state != 'cancelled') return false;
+      _albumRechecks.remove(id);
+      return true;
     });
   }
 
@@ -3764,12 +3887,14 @@ class DownloadService {
     if (externallyRetried) return action();
     final limit = _option(settings, 'retryLimit', 3, 0, 1000);
     var stopped = false;
-    cancelled?.then((_) {
-      AppLog.instance.trace(
-        'lib/services/download_service.dart::DownloadService._retry.closure#1',
-      );
-      stopped = true;
-    });
+    unawaited(
+      cancelled?.then((_) {
+        AppLog.instance.trace(
+          'lib/services/download_service.dart::DownloadService._retry.closure#1',
+        );
+        stopped = true;
+      }),
+    );
     Future<void> checked() async {
       AppLog.instance.trace(
         'lib/services/download_service.dart::DownloadService._retry.checked',
@@ -4123,11 +4248,25 @@ class DownloadService {
     return '下载失败，已保留任务及已确认的扣时结果';
   }
 
+  void _notifyProgress() {
+    AppLog.instance.trace(
+      'lib/services/download_service.dart::DownloadService._notifyProgress',
+    );
+    _progressNotification ??= Timer(const Duration(milliseconds: 200), () {
+      AppLog.instance.trace(
+        'lib/services/download_service.dart::DownloadService._notifyProgress.closure#1',
+      );
+      _notify();
+    });
+  }
+
   void _notify() {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService._notify",
     );
 
+    _progressNotification?.cancel();
+    _progressNotification = null;
     if (!_changes.isClosed) _changes.add(null);
   }
 

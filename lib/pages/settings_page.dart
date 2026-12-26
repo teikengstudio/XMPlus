@@ -2,6 +2,7 @@
 // lib/pages/setting/view.dart, commit
 // d9e9626f1a3f89cd9ca85e18f61aaba02634e12a (GNU GPL v3).
 // Source: https://github.com/bggRGjQaUbCoE/PiliPlus
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -376,6 +377,8 @@ class _AppearanceSettings extends StatefulWidget {
 
 class _AppearanceSettingsState extends State<_AppearanceSettings> {
   bool _editingColor = false;
+  double? _textScaleDraft;
+  bool _savingTextScale = false;
   AppAppearance get appearance {
     AppLog.instance.trace(
       "lib/pages/settings_page.dart::_AppearanceSettingsState.appearance.get",
@@ -412,6 +415,7 @@ class _AppearanceSettingsState extends State<_AppearanceSettings> {
         AppLog.instance.trace(
           "lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1",
         );
+        final textScale = _textScaleDraft ?? appearance.textScale;
         return ListView(
           padding: const EdgeInsets.all(20),
           children: [
@@ -582,12 +586,12 @@ class _AppearanceSettingsState extends State<_AppearanceSettings> {
             ),
             const SizedBox(height: 16),
             _SettingsCard(
-              title: '字号 ${(appearance.textScale * 100).round()}%',
+              title: '字号 ${(textScale * 100).round()}%',
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Slider(
-                    label: '${(appearance.textScale * 100).round()}%',
+                    label: '${(textScale * 100).round()}%',
                     semanticFormatterCallback: (value) {
                       AppLog.instance.trace(
                         "lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#8",
@@ -597,15 +601,52 @@ class _AppearanceSettingsState extends State<_AppearanceSettings> {
                     min: 0.8,
                     max: 1.5,
                     divisions: 14,
-                    value: appearance.textScale,
-                    onChanged: (value) {
-                      AppLog.instance.trace(
-                        "lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#9",
-                      );
-                      appearance.textScale = value;
-                    },
+                    value: textScale,
+                    onChanged: _savingTextScale
+                        ? null
+                        : (value) {
+                            AppLog.instance.trace(
+                              "lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#9",
+                            );
+                            setState(() {
+                              AppLog.instance.trace(
+                                "lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#9.closure#1",
+                              );
+                              _textScaleDraft = value;
+                            });
+                          },
+                    onChangeEnd: _savingTextScale
+                        ? null
+                        : (value) async {
+                            AppLog.instance.trace(
+                              'lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#10',
+                            );
+                            setState(() {
+                              AppLog.instance.trace(
+                                'lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#10.closure#1',
+                              );
+                              _savingTextScale = true;
+                            });
+                            await appearance.setTextScale(value);
+                            if (!mounted) return;
+                            setState(() {
+                              AppLog.instance.trace(
+                                'lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#10.closure#2',
+                              );
+                              _savingTextScale = false;
+                              _textScaleDraft = null;
+                            });
+                          },
                   ),
-                  const Text('文字预览 0123456789'),
+                  MediaQuery(
+                    data: MediaQuery.of(context).copyWith(
+                      textScaler: AppTextScaler(
+                        MediaQuery.textScalerOf(context),
+                        textScale / appearance.textScale,
+                      ),
+                    ),
+                    child: const Text('文字预览 0123456789'),
+                  ),
                   const SizedBox(height: 8),
                   const Text('在系统字号基础上调整，仍保留系统无障碍文字缩放。'),
                 ],
@@ -621,9 +662,9 @@ class _AppearanceSettingsState extends State<_AppearanceSettings> {
                 trailing: const AppIcon(Icons.chevron_right),
                 onTap: () {
                   AppLog.instance.trace(
-                    'lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#10',
+                    'lib/pages/settings_page.dart::_AppearanceSettingsState.build.closure#1.closure#11',
                   );
-                  showPlayerInterfaceSettings(context, runtime);
+                  unawaited(showPlayerInterfaceSettings(context, runtime));
                 },
               ),
             ),
@@ -775,7 +816,8 @@ class _AboutSettings extends StatelessWidget {
                               AppLog.instance.trace(
                                 "lib/pages/settings_page.dart::_AboutSettings.build.closure#1.closure#1",
                               );
-                              if (value != null) updates.setSource(value);
+                              if (value != null)
+                                unawaited(updates.setSource(value));
                             },
                     ),
                   ),
@@ -798,7 +840,7 @@ class _AboutSettings extends StatelessWidget {
                               AppLog.instance.trace(
                                 "lib/pages/settings_page.dart::_AboutSettings.build.closure#1.closure#2",
                               );
-                              updates.check(context, manual: true);
+                              unawaited(updates.check(context, manual: true));
                             },
                     ),
                   ),
@@ -839,9 +881,11 @@ class _AboutSettings extends StatelessWidget {
                         AppLog.instance.trace(
                           "lib/pages/settings_page.dart::_AboutSettings.build.closure#1.closure#3",
                         );
-                        _openContact(
-                          context,
-                          'https://github.com/teikengstudio/XMPlus/releases/latest',
+                        unawaited(
+                          _openContact(
+                            context,
+                            'https://github.com/teikengstudio/XMPlus/releases/latest',
+                          ),
                         );
                       },
                     ),
@@ -869,7 +913,12 @@ class _AboutSettings extends StatelessWidget {
                           "lib/pages/settings_page.dart::_AboutSettings.build.closure#1.closure#4",
                         );
 
-                        _openContact(context, 'https://t.me/+csbfHjIyqkoyNDA1');
+                        unawaited(
+                          _openContact(
+                            context,
+                            'https://t.me/+csbfHjIyqkoyNDA1',
+                          ),
+                        );
                       },
                     ),
                   ),
@@ -887,9 +936,11 @@ class _AboutSettings extends StatelessWidget {
                         AppLog.instance.trace(
                           "lib/pages/settings_page.dart::_AboutSettings.build.closure#1.closure#5",
                         );
-                        _openContact(
-                          context,
-                          'https://github.com/teikengstudio/xmplus',
+                        unawaited(
+                          _openContact(
+                            context,
+                            'https://github.com/teikengstudio/xmplus',
+                          ),
                         );
                       },
                     ),
@@ -940,52 +991,54 @@ class _AboutSettings extends StatelessWidget {
                 AppLog.instance.trace(
                   "lib/pages/settings_page.dart::_AboutSettings.build.closure#1.closure#7",
                 );
-                AppLog.instance.runWithErrorScope(() async {
-                  AppLog.instance.trace(
-                    "lib/pages/settings_page.dart::_AboutSettings.build.closure#1.closure#7.closure#1",
-                  );
+                unawaited(
+                  AppLog.instance.runWithErrorScope(() async {
+                    AppLog.instance.trace(
+                      "lib/pages/settings_page.dart::_AboutSettings.build.closure#1.closure#7.closure#1",
+                    );
 
-                  try {
-                    if (Platform.isAndroid) {
-                      final version = updates.packageInfo?.version;
-                      final ref = version == null ? 'main' : 'v$version';
-                      if (!await launchUrl(
-                        Uri.https(
-                          'github.com',
-                          '/teikengstudio/XMPlus/tree/$ref/licenses/android',
-                        ),
-                        mode: LaunchMode.externalApplication,
-                      )) {
-                        throw const FormatException('无法打开来源页面');
+                    try {
+                      if (Platform.isAndroid) {
+                        final version = updates.packageInfo?.version;
+                        final ref = version == null ? 'main' : 'v$version';
+                        if (!await launchUrl(
+                          Uri.https(
+                            'github.com',
+                            '/teikengstudio/XMPlus/tree/$ref/licenses/android',
+                          ),
+                          mode: LaunchMode.externalApplication,
+                        )) {
+                          throw const FormatException('无法打开来源页面');
+                        }
+                        return;
                       }
-                      return;
+                      final root = p.dirname(Platform.resolvedExecutable);
+                      final opener = Platform.isWindows
+                          ? 'explorer.exe'
+                          : Platform.isMacOS
+                          ? 'open'
+                          : 'xdg-open';
+                      await Process.start(opener, [root], runInShell: false);
+                    } catch (error, stack) {
+                      if (!AppLog.instance.errorWasRecorded(error)) {
+                        AppLog.instance.write(
+                          AppLogLevel.warning,
+                          'settings',
+                          'Opening licenses failed',
+                          error: error,
+                          stackTrace: stack,
+                          promptUser: false,
+                        );
+                      }
+                      if (context.mounted)
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('无法打开许可与来源，请查看项目仓库中的 licenses 目录'),
+                          ),
+                        );
                     }
-                    final root = p.dirname(Platform.resolvedExecutable);
-                    final opener = Platform.isWindows
-                        ? 'explorer.exe'
-                        : Platform.isMacOS
-                        ? 'open'
-                        : 'xdg-open';
-                    await Process.start(opener, [root], runInShell: false);
-                  } catch (error, stack) {
-                    if (!AppLog.instance.errorWasRecorded(error)) {
-                      AppLog.instance.write(
-                        AppLogLevel.warning,
-                        'settings',
-                        'Opening licenses failed',
-                        error: error,
-                        stackTrace: stack,
-                        promptUser: false,
-                      );
-                    }
-                    if (context.mounted)
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('无法打开许可与来源，请查看项目仓库中的 licenses 目录'),
-                        ),
-                      );
-                  }
-                });
+                  }),
+                );
               },
             ),
           ],

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -210,7 +211,7 @@ class _PlaybackSpeedControlState extends State<PlaybackSpeedControl> {
                                   AppLog.instance.trace(
                                     "lib/pages/playback_speed_control.dart::_PlaybackSpeedControlState.build.closure#2",
                                   );
-                                  _save(speed);
+                                  unawaited(_save(speed));
                                 },
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(10),

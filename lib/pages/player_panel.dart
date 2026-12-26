@@ -378,6 +378,8 @@ class _PlayerPanelState extends State<PlayerPanel> {
   Future<void> Function()? _retryCommand;
   int _playbackFailureRevision = 0;
   String? _observedPlayerError;
+  (String?, int, int)? _observedPlaybackContext;
+  StreamSubscription<void>? _progressChanges;
   final _moreMenuController = MenuController();
   XmlyClient? _favoriteClient;
   String? _favoriteKey, _favoriteTrackId, _favoriteError;
@@ -417,6 +419,17 @@ class _PlayerPanelState extends State<PlayerPanel> {
     AppLog.instance.trace(
       'lib/pages/player_panel.dart::_PlayerPanelState._playbackFailureChanged',
     );
+    final player = _runtime.player;
+    final playbackContext = (
+      player.current?.id,
+      player.playbackEpoch,
+      player.playbackRecoveryRevision,
+    );
+    if (_observedPlaybackContext != playbackContext) {
+      _observedPlaybackContext = playbackContext;
+      _error = null;
+      _retryCommand = null;
+    }
     final error = _runtime.player.error;
     if (error != null && error != _observedPlayerError) {
       _playbackFailureRevision++;
@@ -432,6 +445,18 @@ class _PlayerPanelState extends State<PlayerPanel> {
     _observedPlayerError = _runtime.player.error;
   }
 
+  void _progressChanged(void _) {
+    AppLog.instance.trace(
+      'lib/pages/player_panel.dart::_PlayerPanelState._progressChanged',
+    );
+    if (mounted)
+      setState(() {
+        AppLog.instance.trace(
+          'lib/pages/player_panel.dart::_PlayerPanelState._progressChanged.closure#1',
+        );
+      });
+  }
+
   @override
   void initState() {
     AppLog.instance.trace(
@@ -440,6 +465,8 @@ class _PlayerPanelState extends State<PlayerPanel> {
 
     super.initState();
     _observedPlayerError = _runtime.player.error;
+    _playbackFailureChanged();
+    _progressChanges = _runtime.player.progressChanges.listen(_progressChanged);
     _runtime.addListener(_playbackFailureChanged);
     _runtime.addListener(_favoriteContextChanged);
     _runtime.addListener(_likeContextChanged);
@@ -463,6 +490,12 @@ class _PlayerPanelState extends State<PlayerPanel> {
     if (oldWidget.runtime != _runtime) {
       oldWidget.runtime.removeListener(_playbackFailureChanged);
       _observedPlayerError = _runtime.player.error;
+      _observedPlaybackContext = null;
+      _playbackFailureChanged();
+      unawaited(_progressChanges?.cancel());
+      _progressChanges = _runtime.player.progressChanges.listen(
+        _progressChanged,
+      );
       _runtime.addListener(_playbackFailureChanged);
       oldWidget.runtime.removeListener(_favoriteContextChanged);
       oldWidget.runtime.removeListener(_likeContextChanged);
@@ -494,6 +527,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
       "lib/pages/player_panel.dart::_PlayerPanelState.dispose",
     );
 
+    unawaited(_progressChanges?.cancel());
     _runtime.removeListener(_playbackFailureChanged);
     _runtime.removeListener(_favoriteContextChanged);
     _runtime.removeListener(_likeContextChanged);
@@ -1567,9 +1601,9 @@ class _PlayerPanelState extends State<PlayerPanel> {
                 "lib/pages/player_panel.dart::_PlayerPanelState._favoriteControl.closure#1",
               );
               if (_favoriteError != null) {
-                _refreshFavorite();
+                unawaited(_refreshFavorite());
               } else {
-                _favoriteAction(track);
+                unawaited(_favoriteAction(track));
               }
             },
       icon: AppIcon(
@@ -1601,6 +1635,8 @@ class _PlayerPanelState extends State<PlayerPanel> {
       final playbackCommand =
           command == _runtime.player.resume || command == _runtime.player.pause;
       final failureRevision = _playbackFailureRevision;
+      final player = _runtime.player;
+      final commandSource = (player.current?.id, player.playbackEpoch);
       setState(() {
         AppLog.instance.trace(
           "lib/pages/player_panel.dart::_PlayerPanelState._act.closure#1.closure#1",
@@ -1621,7 +1657,10 @@ class _PlayerPanelState extends State<PlayerPanel> {
             );
             if (playbackCommand) _markPlaybackFailure(failureRevision);
             _error = error.message;
-            _retryCommand = command;
+            _retryCommand =
+                commandSource == (player.current?.id, player.playbackEpoch)
+                ? command
+                : player.resume;
           });
       } catch (error, stack) {
         _recordPlayerPanelError('Player command failed', error, stack);
@@ -1632,7 +1671,10 @@ class _PlayerPanelState extends State<PlayerPanel> {
             );
             if (playbackCommand) _markPlaybackFailure(failureRevision);
             _error = '操作未完成，请重试';
-            _retryCommand = command;
+            _retryCommand =
+                commandSource == (player.current?.id, player.playbackEpoch)
+                ? command
+                : player.resume;
           });
       } finally {
         if (mounted)
@@ -1732,11 +1774,13 @@ class _PlayerPanelState extends State<PlayerPanel> {
 
     _moreMenuController.close();
     final track = _runtime.player.current;
-    showQuickPlaybackSettings(
-      _navigator.context,
-      _runtime,
-      albumId: track?.albumId.isNotEmpty == true ? track!.albumId : null,
-      albumTitle: track?.album,
+    unawaited(
+      showQuickPlaybackSettings(
+        _navigator.context,
+        _runtime,
+        albumId: track?.albumId.isNotEmpty == true ? track!.albumId : null,
+        albumTitle: track?.album,
+      ),
     );
   }
 
@@ -1745,7 +1789,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
       "lib/pages/player_panel.dart::_PlayerPanelState._skipSegments",
     );
     _moreMenuController.close();
-    showSkipSegmentsSettings(_navigator.context, _runtime);
+    unawaited(showSkipSegmentsSettings(_navigator.context, _runtime));
   }
 
   void _openAlbum(String albumId) {
@@ -1754,23 +1798,25 @@ class _PlayerPanelState extends State<PlayerPanel> {
     );
 
     if (albumId.isEmpty) return;
-    showLocalPanel<void>(
-      context: _navigator.context,
-      title: '专辑详情',
-      width: 660,
-      height: 760,
-      showHeader: false,
-      builder: (_) {
-        AppLog.instance.trace(
-          "lib/pages/player_panel.dart::_PlayerPanelState._openAlbum.closure#1",
-        );
-        return AlbumPageView(
-          runtime: _runtime,
-          albumId: albumId,
-          accountIdentity: _runtime.player.libraryIdentity,
-          inPanel: true,
-        );
-      },
+    unawaited(
+      showLocalPanel<void>(
+        context: _navigator.context,
+        title: '专辑详情',
+        width: 660,
+        height: 760,
+        showHeader: false,
+        builder: (_) {
+          AppLog.instance.trace(
+            "lib/pages/player_panel.dart::_PlayerPanelState._openAlbum.closure#1",
+          );
+          return AlbumPageView(
+            runtime: _runtime,
+            albumId: albumId,
+            accountIdentity: _runtime.player.libraryIdentity,
+            inPanel: true,
+          );
+        },
+      ),
     );
   }
 
@@ -1783,20 +1829,22 @@ class _PlayerPanelState extends State<PlayerPanel> {
       _selectPage(3);
       return;
     }
-    showLocalPanel<void>(
-      context: _navigator.context,
-      title: '播放列表',
-      width: 560,
-      height: 760,
-      builder: (_) {
-        AppLog.instance.trace(
-          'lib/pages/player_panel.dart::_PlayerPanelState._queue.closure#1',
-        );
-        return PlayerQueuePanel(
-          key: ValueKey(_runtime.player),
-          runtime: _runtime,
-        );
-      },
+    unawaited(
+      showLocalPanel<void>(
+        context: _navigator.context,
+        title: '播放列表',
+        width: 560,
+        height: 760,
+        builder: (_) {
+          AppLog.instance.trace(
+            'lib/pages/player_panel.dart::_PlayerPanelState._queue.closure#1',
+          );
+          return PlayerQueuePanel(
+            key: ValueKey(_runtime.player),
+            runtime: _runtime,
+          );
+        },
+      ),
     );
   }
 
@@ -1860,7 +1908,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
               AppLog.instance.trace(
                 "lib/pages/player_panel.dart::_PlayerPanelState._button.closure#1",
               );
-              _act(command);
+              unawaited(_act(command));
             },
       icon: AppIcon(icon, size: iconSize),
     );
@@ -1896,7 +1944,8 @@ class _PlayerPanelState extends State<PlayerPanel> {
                 .clamp(0.0, max)
                 .toDouble();
         final settings = player.effectiveSettings;
-        final message = _error ?? player.error ?? player.warning;
+        final message =
+            _error ?? player.error ?? player.warning ?? player.status;
         final failed = _error != null || player.error != null;
         Widget playerMessage() {
           AppLog.instance.trace(
@@ -1924,7 +1973,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
                                 AppLog.instance.trace(
                                   'lib/pages/player_panel.dart::_PlayerPanelState.build.closure#1.playerMessage.closure#1',
                                 );
-                                _act(_retryCommand ?? player.resume);
+                                unawaited(_act(_retryCommand ?? player.resume));
                               }
                       : _settings,
                   icon: AppIcon(
@@ -2529,7 +2578,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
                     AppLog.instance.trace(
                       'lib/pages/player_panel.dart::_PlayerPanelState.build.closure#1.actionControl.closure#1',
                     );
-                    showSleepTimerDialog(context, _runtime);
+                    unawaited(showSleepTimerDialog(context, _runtime));
                   },
                   leadingIcon: const AppIcon(Icons.timer_outlined),
                   child: Text(sleep == null ? '开始定时' : '调整定时'),
@@ -2583,22 +2632,24 @@ class _PlayerPanelState extends State<PlayerPanel> {
                       AppLog.instance.trace(
                         'lib/pages/player_panel.dart::_PlayerPanelState.build.closure#1.actionControl.closure#4',
                       );
-                      _act(() async {
-                        AppLog.instance.trace(
-                          'lib/pages/player_panel.dart::_PlayerPanelState.build.closure#1.actionControl.closure#4.closure#1',
-                        );
-                        final savedPosition = player.position;
-                        await player.bookmark();
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                '已添加书签 · ${playbackTime(savedPosition)}',
-                              ),
-                            ),
+                      unawaited(
+                        _act(() async {
+                          AppLog.instance.trace(
+                            'lib/pages/player_panel.dart::_PlayerPanelState.build.closure#1.actionControl.closure#4.closure#1',
                           );
-                        }
-                      });
+                          final savedPosition = player.position;
+                          await player.bookmark();
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  '已添加书签 · ${playbackTime(savedPosition)}',
+                                ),
+                              ),
+                            );
+                          }
+                        }),
+                      );
                     },
               icon: const AppIcon(Icons.bookmark_add_outlined, size: 20),
               label: '书签',
@@ -2638,7 +2689,7 @@ class _PlayerPanelState extends State<PlayerPanel> {
                 AppLog.instance.trace(
                   'lib/pages/player_panel.dart::_PlayerPanelState.build.closure#1.closure#5',
                 );
-                showPlayerInterfaceSettings(context, _runtime);
+                unawaited(showPlayerInterfaceSettings(context, _runtime));
                 _moreMenuController.close();
               },
               child: const Text('自定义快捷操作'),

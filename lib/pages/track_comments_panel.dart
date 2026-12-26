@@ -754,7 +754,7 @@ class _CommentContentState extends State<_CommentContent> {
                               AppLog.instance.trace(
                                 "lib/pages/track_comments_panel.dart::_CommentContentState.build.closure#2",
                               );
-                              _mutate();
+                              unawaited(_mutate());
                             },
                       icon: _busy
                           ? const SizedBox.square(
@@ -803,7 +803,7 @@ class _CommentContentState extends State<_CommentContent> {
                                 AppLog.instance.trace(
                                   "lib/pages/track_comments_panel.dart::_CommentContentState.build.closure#3",
                                 );
-                                _mutate(delete: true);
+                                unawaited(_mutate(delete: true));
                               },
                         style: TextButton.styleFrom(
                           minimumSize: const Size(48, 48),
@@ -1013,7 +1013,7 @@ class _FeedFooter extends StatelessWidget {
                       AppLog.instance.trace(
                         "lib/pages/track_comments_panel.dart::_FeedFooter.build.closure#1",
                       );
-                      feed.load(reset: feed.retryReset);
+                      unawaited(feed.load(reset: feed.retryReset));
                     },
                     child: const Text('重试'),
                   ),
@@ -1030,7 +1030,7 @@ class _FeedFooter extends StatelessWidget {
                             AppLog.instance.trace(
                               "lib/pages/track_comments_panel.dart::_FeedFooter.build.closure#2",
                             );
-                            feed.load();
+                            unawaited(feed.load());
                           },
                 child: Text(feed.page >= 250 ? '已加载 5000 条，请刷新查看' : '加载更多'),
               )

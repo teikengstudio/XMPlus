@@ -8,7 +8,6 @@ import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
-import 'package:get/get.dart';
 import 'package:synchronized/synchronized.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 import 'package:window_manager/window_manager.dart';
@@ -94,6 +93,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
   Route<dynamic>? _closeDialog;
   Future<void>? _closeWork;
   bool _exitPending = false, _choosingCloseAction = false;
+  bool _repeatDownloadConfirmation = false;
   String? _windowCloseError;
 
   @override
@@ -113,7 +113,6 @@ class _MyAppState extends State<MyApp> with WindowListener {
     };
     if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
       windowManager.addListener(this);
-      unawaited(windowManager.setPreventClose(true));
     }
     if (Platform.isWindows) {
       _tray.ensureReady();
@@ -125,7 +124,11 @@ class _MyAppState extends State<MyApp> with WindowListener {
     _lifecycle = AppLifecycleListener(onShow: _onOpen, onResume: _showNext);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       AppLog.instance.trace('lib/app.dart::_MyAppState.initState.closure#3');
-      if (mounted) unawaited(_onOpen());
+      if (mounted) {
+        final warning = widget.runtime.startupWarning;
+        if (warning != null) _showWindowError(warning);
+        unawaited(_onOpen());
+      }
     });
   }
 
@@ -314,9 +317,11 @@ class _MyAppState extends State<MyApp> with WindowListener {
       // A timer can fire while a close dialog is waiting for user input.
       // Dismiss only our dialog; an explicit exit still confirms downloads.
       final dialog = _closeDialog;
-      if (dialog != null &&
-          dialog.isActive &&
-          (_choosingCloseAction || widget.runtime.scheduledExit)) {
+      if (dialog != null && dialog.isActive) {
+        _repeatDownloadConfirmation =
+            explicitExit &&
+            !_choosingCloseAction &&
+            !widget.runtime.scheduledExit;
         _navigator.currentState?.removeRoute(dialog);
       }
     }
@@ -328,6 +333,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
 
         _closeWork = null;
         _exitPending = false;
+        _repeatDownloadConfirmation = false;
         widget.runtime.scheduledExit = false;
         if (mounted)
           setState(() {
@@ -343,6 +349,10 @@ class _MyAppState extends State<MyApp> with WindowListener {
     AppLog.instance.trace("lib/app.dart::_MyAppState._askClose");
 
     await _restoreMainWindow();
+    if (widget.runtime.scheduledExit ||
+        (_choosingCloseAction && _exitPending)) {
+      return null;
+    }
     final context = _navigator.currentContext;
     if (context == null) return null;
     final route = DialogRoute<T>(
@@ -424,7 +434,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
             }
           }
         }
-        if (!widget.runtime.exitOnly &&
+        while (!widget.runtime.exitOnly &&
             !widget.runtime.scheduledExit &&
             !widget.runtime.restoringBackup &&
             !widget.runtime.restoreNeedsReload &&
@@ -434,6 +444,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
               );
               return task.active;
             })) {
+          _repeatDownloadConfirmation = false;
           final confirmed = await _askClose<bool>(
             Builder(
               builder: (context) {
@@ -467,7 +478,11 @@ class _MyAppState extends State<MyApp> with WindowListener {
               },
             ),
           );
+          if (_repeatDownloadConfirmation && !widget.runtime.scheduledExit) {
+            continue;
+          }
           if (confirmed != true && !widget.runtime.scheduledExit) return;
+          break;
         }
         if (await widget.runtime.close()) {
           if (Platform.isWindows) _tray.dispose();
@@ -850,7 +865,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
       listenable: _appearance,
       builder: (context, _) {
         AppLog.instance.trace("lib/app.dart::_MyAppState.build.closure#1");
-        return GetMaterialApp(
+        return MaterialApp(
           title: 'XMPlus',
           navigatorKey: _navigator,
           scaffoldMessengerKey: _messenger,
@@ -870,7 +885,6 @@ class _MyAppState extends State<MyApp> with WindowListener {
           themeMode: _appearance.themeMode,
           localizationsDelegates: GlobalMaterialLocalizations.delegates,
           locale: const Locale('zh', 'CN'),
-          fallbackLocale: const Locale('zh', 'CN'),
           supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
           scrollBehavior: const CustomScrollBehavior(),
           builder: (context, child) {

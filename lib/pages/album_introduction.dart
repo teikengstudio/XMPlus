@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -16,7 +17,6 @@ class AlbumIntroduction extends StatelessWidget {
     required this.text,
     required this.client,
     required this.albumId,
-    required this.onOpenAlbum,
     this.subscriptionAction,
     this.album,
     super.key,
@@ -25,7 +25,6 @@ class AlbumIntroduction extends StatelessWidget {
   final String text;
   final XmlyClient client;
   final String albumId;
-  final ValueChanged<Album> onOpenAlbum;
   final Widget? subscriptionAction;
   final Album? album;
 
@@ -45,14 +44,14 @@ class AlbumIntroduction extends StatelessWidget {
     }
 
     if (MediaQuery.sizeOf(context).width >= 700) {
-      showLocalPanel<void>(
+      unawaited(showLocalPanel<void>(
         context: context,
         title: '专辑详情',
         width: 760,
         height: MediaQuery.sizeOf(context).height * .9,
         showHeader: false,
         builder: reader,
-      );
+      ));
     } else {
       Navigator.of(context).push<void>(MaterialPageRoute(builder: reader));
     }
@@ -120,7 +119,7 @@ class _CompleteIntroductionState extends State<_CompleteIntroduction> {
       "lib/pages/album_introduction.dart::_CompleteIntroductionState.initState",
     );
     super.initState();
-    _load();
+    unawaited(_load());
   }
 
   @override
@@ -131,7 +130,7 @@ class _CompleteIntroductionState extends State<_CompleteIntroduction> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.client != widget.client ||
         oldWidget.albumId != widget.albumId) {
-      _load();
+      unawaited(_load());
     }
   }
 
