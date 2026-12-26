@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
-import 'package:uuid/uuid.dart';
+import 'package:synchronized/synchronized.dart';
 
 import '../api/xmly_client.dart';
 import '../models/xmly_models.dart';
@@ -38,6 +38,32 @@ class MediaPipeline {
   final Map<String, int> _leases = {};
   final Map<String, String> _directories = {};
   final Set<String> _finished = {};
+  final Map<String, _TaskOperations> _taskLocks = {};
+
+  Future<T> _withTaskLock<T>(String id, Future<T> Function() operation) async {
+    AppLog.instance.trace(
+      "lib/services/media_pipeline.dart::MediaPipeline._withTaskLock",
+    );
+    final pending = _taskLocks.putIfAbsent(id, _TaskOperations.new);
+    pending.users++;
+    try {
+      return await pending.lock.synchronized(operation);
+    } finally {
+      if (--pending.users == 0) _taskLocks.remove(id);
+    }
+  }
+
+  Future<T> _runTask<T>(String id, Future<T> Function() operation) {
+    AppLog.instance.trace(
+      "lib/services/media_pipeline.dart::MediaPipeline._runTask",
+    );
+    return AppLog.instance.runWithErrorScope(() {
+      AppLog.instance.trace(
+        "lib/services/media_pipeline.dart::MediaPipeline._runTask.closure#1",
+      );
+      return _withTaskLock(id, operation);
+    });
+  }
 
   AudioCache? taskCache(String taskId) {
     AppLog.instance.trace(
@@ -129,11 +155,12 @@ class MediaPipeline {
     AppLog.instance.trace(
       "lib/services/media_pipeline.dart::MediaPipeline.processOnly",
     );
-    return AppLog.instance.runWithErrorScope(() async {
+    return _runTask(task.id, () async {
       AppLog.instance.trace(
         "lib/services/media_pipeline.dart::MediaPipeline.processOnly.closure#1",
       );
 
+      _finished.remove(task.id);
       await control.checkpoint();
       final directory = _cacheDirectory(task);
       final source = await _verifiedSource(directory, task, control);
@@ -214,11 +241,12 @@ class MediaPipeline {
     AppLog.instance.trace(
       "lib/services/media_pipeline.dart::MediaPipeline.transfer",
     );
-    return AppLog.instance.runWithErrorScope(() async {
+    return _runTask(task.id, () async {
       AppLog.instance.trace(
         "lib/services/media_pipeline.dart::MediaPipeline.transfer.closure#1",
       );
 
+      _finished.remove(task.id);
       final directory = _cacheDirectory(task);
       final download = task.settings['download'] as Map? ?? const {};
       await paths.checkRoot(
@@ -299,36 +327,40 @@ class MediaPipeline {
           }.contains(extension)) {
             throw const XmlyException('invalid_media', '无法识别源音频格式');
           }
-          final temporary = p.join(
-            directory,
-            'assemble-${const Uuid().v4()}.$extension',
-          );
-          await cache.assemble(temporary);
-          final sourcePath = p.join(directory, 'source.$extension');
-          await paths.commit(temporary, sourcePath, overwrite: true);
-          final digest = await MediaHash.file(
-            sourcePath,
-            checkpoint: control.checkpoint,
-          );
-          source = (sourcePath, digest);
-          final manifest = File(
-            p.join(directory, 'source-${const Uuid().v4()}.json'),
-          );
-          await manifest.writeAsString(
-            jsonEncode({
-              'account': task.accountIdentity,
-              'track': task.track.id,
-              'task': task.id,
-              'extension': extension,
-              'sha256': digest,
-            }),
-            flush: true,
-          );
-          await paths.commit(
-            manifest.path,
-            p.join(directory, 'source.json'),
-            overwrite: true,
-          );
+          final staging = await Directory(directory).createTemp('assemble-');
+          try {
+            final temporary = p.join(staging.path, 'source.$extension');
+            await cache.assemble(temporary);
+            final sourcePath = p.join(directory, 'source.$extension');
+            await paths.commit(temporary, sourcePath, overwrite: true);
+            final digest = await MediaHash.file(
+              sourcePath,
+              checkpoint: control.checkpoint,
+            );
+            source = (sourcePath, digest);
+            final manifest = File(p.join(staging.path, 'source.json'));
+            await manifest.writeAsString(
+              jsonEncode({
+                'account': task.accountIdentity,
+                'track': task.track.id,
+                'task': task.id,
+                'extension': extension,
+                'sha256': digest,
+              }),
+              flush: true,
+            );
+            await paths.commit(
+              manifest.path,
+              p.join(directory, 'source.json'),
+              overwrite: true,
+            );
+          } finally {
+            try {
+              await staging.delete(recursive: true);
+            } on FileSystemException catch (error, stack) {
+              _cleanupFailure(task.id, error, stack, primaryFailed: true);
+            }
+          }
         }
         final result = await _process(task, source.$1, source.$2, control);
         completed = true;
@@ -346,7 +378,7 @@ class MediaPipeline {
               !_leases.containsKey(task.id)) {
             await cache.pause();
           }
-          _controls.remove(task.id);
+          if (identical(_controls[task.id], control)) _controls.remove(task.id);
           if (_finished.contains(task.id) && !_leases.containsKey(task.id)) {
             await _discardFinished(task.id);
           }
@@ -407,59 +439,78 @@ class MediaPipeline {
     await _caches[taskId]?.pause();
   }
 
-  Future<void> detachTask(String id) async {
+  Future<void> detachTask(String id) {
     AppLog.instance.trace(
       "lib/services/media_pipeline.dart::MediaPipeline.detachTask",
     );
 
-    if (_controls.containsKey(id) || (_leases[id] ?? 0) > 0) {
-      throw const XmlyException('cache_in_use', '请先停止引用此任务的播放和下载');
-    }
-    await _caches[id]?.close();
-    _caches.remove(id);
-    _directories.remove(id);
-    _finished.remove(id);
+    return _withTaskLock(id, () async {
+      AppLog.instance.trace(
+        "lib/services/media_pipeline.dart::MediaPipeline.detachTask.closure#1",
+      );
+      if (_controls.containsKey(id) || (_leases[id] ?? 0) > 0) {
+        throw const XmlyException('cache_in_use', '请先停止引用此任务的播放和下载');
+      }
+      await _caches[id]?.close();
+      _caches.remove(id);
+      _directories.remove(id);
+      _finished.remove(id);
+    });
   }
 
-  Future<void> discardSource(DownloadTask task) async {
+  Future<void> discardSource(DownloadTask task) {
     AppLog.instance.trace(
       "lib/services/media_pipeline.dart::MediaPipeline.discardSource",
     );
 
-    if (_controls.containsKey(task.id) || (_leases[task.id] ?? 0) > 0) {
-      throw const XmlyException('cache_in_use', '请先停止引用此任务的播放和下载');
-    }
-    final directory = _cacheDirectory(task);
-    final cache = _caches[task.id];
-    if (cache != null) {
-      await cache.deleteRegenerable();
-    } else if (await Directory(directory).exists()) {
-      await Directory(directory).delete(recursive: true);
-    }
-    _caches.remove(task.id);
-    _directories.remove(task.id);
-    _finished.remove(task.id);
+    return _withTaskLock(task.id, () async {
+      AppLog.instance.trace(
+        "lib/services/media_pipeline.dart::MediaPipeline.discardSource.closure#1",
+      );
+      if (_controls.containsKey(task.id) || (_leases[task.id] ?? 0) > 0) {
+        throw const XmlyException('cache_in_use', '请先停止引用此任务的播放和下载');
+      }
+      final directory = _cacheDirectory(task);
+      final cache = _caches[task.id];
+      if (cache != null) {
+        await cache.deleteRegenerable();
+      } else if (await Directory(directory).exists()) {
+        await Directory(directory).delete(recursive: true);
+      }
+      _caches.remove(task.id);
+      _directories.remove(task.id);
+      _finished.remove(task.id);
+    });
   }
 
-  Future<void> _discardFinished(String id) async {
+  Future<void> _discardFinished(String id) {
     AppLog.instance.trace(
       "lib/services/media_pipeline.dart::MediaPipeline._discardFinished",
     );
 
-    final cache = _caches.remove(id);
-    final directory = _directories[id];
-    try {
-      if (cache != null) {
-        await cache.deleteRegenerable();
-      } else if (directory != null && await Directory(directory).exists()) {
-        await Directory(directory).delete(recursive: true);
+    return _withTaskLock(id, () async {
+      AppLog.instance.trace(
+        "lib/services/media_pipeline.dart::MediaPipeline._discardFinished.closure#1",
+      );
+      if (!_finished.contains(id) ||
+          _controls.containsKey(id) ||
+          _leases.containsKey(id))
+        return;
+      final cache = _caches.remove(id);
+      final directory = _directories[id];
+      try {
+        if (cache != null) {
+          await cache.deleteRegenerable();
+        } else if (directory != null && await Directory(directory).exists()) {
+          await Directory(directory).delete(recursive: true);
+        }
+        _finished.remove(id);
+        _directories.remove(id);
+      } on FileSystemException catch (error, stack) {
+        _cleanupFailure(id, error, stack, primaryFailed: true);
+        // Keep the cleanup target for a later release/close; never delete final output.
       }
-      _finished.remove(id);
-      _directories.remove(id);
-    } on FileSystemException catch (error, stack) {
-      _cleanupFailure(id, error, stack, primaryFailed: true);
-      // Keep the cleanup target for a later release/close; never delete final output.
-    }
+    });
   }
 
   void _cleanupFailure(
@@ -500,4 +551,9 @@ class MediaPipeline {
     _controls.clear();
     _leases.clear();
   }
+}
+
+class _TaskOperations {
+  final Lock lock = Lock(reentrant: true);
+  int users = 0;
 }

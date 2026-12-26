@@ -129,7 +129,7 @@ class _GeetestDialogState extends State<GeetestDialog> {
     );
 
     super.initState();
-    _prepare();
+    unawaited(_prepare());
   }
 
   Future<void> _prepare() {

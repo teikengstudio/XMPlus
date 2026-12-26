@@ -57,10 +57,6 @@ void _recordCatalogueError(
         'account_changed',
         'account_mismatch',
         'missing_account',
-        'confirmation_required',
-        'confirmation_changed',
-        'insufficient_quota',
-        'usage_uncertain',
         'rate_limited',
         'rejected',
         'permission_denied',
@@ -79,7 +75,6 @@ void _recordCatalogueError(
         'catalogue_changed',
         'track_position_missing',
         'task_busy',
-        'original_account_required',
       }.contains(error.code);
   log.write(
     recoverable || expected ? AppLogLevel.warning : AppLogLevel.error,
@@ -296,7 +291,7 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     _showHotWords = widget.runtime.showHotWords;
     widget.runtime.addListener(_runtimeChanged);
     _query.addListener(_queryChanged);
-    _loadHotWords();
+    unawaited(_loadHotWords());
   }
 
   @override
@@ -321,7 +316,7 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     _result = null;
     _resultQuery = null;
     _error = null;
-    _loadHotWords();
+    unawaited(_loadHotWords());
   }
 
   void _runtimeChanged() {
@@ -341,7 +336,7 @@ class _DiscoveryPageState extends State<DiscoveryPage>
       _hotWords = const [];
       _hotAttempted = false;
     });
-    if (enabled) _loadHotWords();
+    if (enabled) unawaited(_loadHotWords());
   }
 
   void _queryChanged() {
@@ -363,7 +358,7 @@ class _DiscoveryPageState extends State<DiscoveryPage>
         _error = null;
         _loading = false;
       });
-      _loadHotWords();
+      unawaited(_loadHotWords());
     } else {
       setState(() {
         AppLog.instance.trace(
@@ -417,6 +412,7 @@ class _DiscoveryPageState extends State<DiscoveryPage>
       if (mounted &&
           generation == _hotGeneration &&
           widget.runtime.showHotWords) {
+        _hotAttempted = false;
         _recordCatalogueError(
           'Hot words unavailable',
           error,
@@ -1413,10 +1409,10 @@ class _AlbumPageViewState extends State<AlbumPageView> {
     widget.runtime.addListener(_runtimeChanged);
     _downloaded = _completedTrackIds();
     _restoreCache();
-    _loadPage(1, target: widget.initialTrack);
+    unawaited(_loadPage(1, target: widget.initialTrack));
     _scanUpdates();
-    _loadSubscription();
-    _loadOverview();
+    unawaited(_loadSubscription());
+    unawaited(_loadOverview());
     _playerChanges = widget.runtime.player.changes.listen((_) {
       AppLog.instance.trace(
         "lib/pages/catalogue_page.dart::_AlbumPageViewState.initState.closure#1",
@@ -1437,7 +1433,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
       return;
     oldWidget.runtime.removeListener(_runtimeChanged);
     widget.runtime.addListener(_runtimeChanged);
-    _playerChanges?.cancel();
+    unawaited(_playerChanges?.cancel());
     _playerChanges = widget.runtime.player.changes.listen((_) {
       AppLog.instance.trace(
         "lib/pages/catalogue_page.dart::_AlbumPageViewState.didUpdateWidget.closure#1",
@@ -1460,9 +1456,9 @@ class _AlbumPageViewState extends State<AlbumPageView> {
     _offline = false;
     _clearSelection();
     _restoreCache();
-    _loadSubscription();
-    _loadOverview();
-    _loadPage(1, target: widget.initialTrack);
+    unawaited(_loadSubscription());
+    unawaited(_loadOverview());
+    unawaited(_loadPage(1, target: widget.initialTrack));
   }
 
   @override
@@ -1474,7 +1470,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
     widget.runtime.removeListener(_runtimeChanged);
     _generation++;
     _overviewRequest++;
-    _playerChanges?.cancel();
+    unawaited(_playerChanges?.cancel());
     _actionChanges.dispose();
     _cancelCatalogue();
     _range.dispose();
@@ -1531,10 +1527,10 @@ class _AlbumPageViewState extends State<AlbumPageView> {
       }
     });
     if (accountChanged || (libraryChanged && !_subscriptionMutating)) {
-      _loadSubscription();
+      unawaited(_loadSubscription());
     }
-    if (accountChanged) _loadPage(1, target: widget.initialTrack);
-    if (accountChanged) _loadOverview();
+    if (accountChanged) unawaited(_loadPage(1, target: widget.initialTrack));
+    if (accountChanged) unawaited(_loadOverview());
     _actionsChanged();
   }
 
@@ -1550,20 +1546,6 @@ class _AlbumPageViewState extends State<AlbumPageView> {
       "lib/pages/catalogue_page.dart::_AlbumPageViewState._anchorData.get",
     );
     return xmlyMap(xmlyMap(_overview?['anchor'])['baseAnchor']);
-  }
-
-  int get _catalogueTotal {
-    AppLog.instance.trace(
-      "lib/pages/catalogue_page.dart::_AlbumPageViewState._catalogueTotal.get",
-    );
-    if (!_cachedView) return _total;
-    var total = _album?.total ?? 0;
-    if (total > 0) return total;
-    for (final track in _cachedTracks()) {
-      final position = _trackOrdinal(track) ?? 0;
-      if (position > total) total = position;
-    }
-    return total > 0 ? total : _total;
   }
 
   Future<void> _loadOverview() async {
@@ -2054,8 +2036,8 @@ class _AlbumPageViewState extends State<AlbumPageView> {
     AppLog.instance.trace(
       "lib/pages/catalogue_page.dart::_AlbumPageViewState._chooseRange",
     );
-    if (_catalogueTotal < 1 || _busy) return;
-    final epoch = _accountEpoch, total = _catalogueTotal;
+    if (_total < 1 || _busy) return;
+    final epoch = _accountEpoch, total = _total;
     final start = await showDialog<int>(
       context: context,
       barrierLabel: '关闭集数选择',
@@ -2113,11 +2095,12 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                       );
                       final first = index * _pageSize + 1,
                           last = ((index + 1) * _pageSize).clamp(1, total);
-                      final position =
-                          _rangeStart ??
-                          (_visible.isEmpty
-                              ? 1
-                              : _trackOrdinal(_visible.first) ?? 1);
+                      final position = _cachedView
+                          ? (_page - 1) * _pageSize + 1
+                          : _rangeStart ??
+                                (_visible.isEmpty
+                                    ? 1
+                                    : _trackOrdinal(_visible.first) ?? 1);
                       final selected = position >= first && position <= last;
                       return Semantics(
                         selected: selected,
@@ -2162,8 +2145,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
     AppLog.instance.trace(
       "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadRange",
     );
-    final total = _catalogueTotal,
-        end = (start + _pageSize - 1).clamp(start, _catalogueTotal);
+    final total = _total, end = (start + _pageSize - 1).clamp(start, _total);
     final firstPage = (_ascending ? start - 1 : total - end) ~/ _pageSize + 1;
     final lastPage = (_ascending ? end - 1 : total - start) ~/ _pageSize + 1;
     final client = _client,
@@ -2211,14 +2193,19 @@ class _AlbumPageViewState extends State<AlbumPageView> {
         AppLog.instance.trace(
           "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadRange.closure#3",
         );
-        _page = firstPage;
-        _visible = tracks.where((track) {
-          AppLog.instance.trace(
-            "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadRange.closure#3.closure#1",
-          );
-          final position = track.officialPosition;
-          return position != null && position >= start && position <= end;
-        }).toList();
+        if (_offline || _cachedView) {
+          _rangeStart = null;
+          _showCached((start - 1) ~/ _pageSize + 1, orderedTracks: tracks);
+        } else {
+          _page = firstPage;
+          _visible = tracks.where((track) {
+            AppLog.instance.trace(
+              "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadRange.closure#3.closure#1",
+            );
+            final position = track.officialPosition;
+            return position != null && position >= start && position <= end;
+          }).toList();
+        }
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         AppLog.instance.trace(
@@ -2564,6 +2551,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                 "lib/pages/catalogue_page.dart::_AlbumPageViewState._changeSubscription.closure#1.closure#6",
               );
               _subscribed = value;
+              if (value == desired) _subscriptionError = null;
             });
           }
         } catch (error, stack) {
@@ -2721,45 +2709,12 @@ class _AlbumPageViewState extends State<AlbumPageView> {
       final generation = ++_generation;
       _cancelCatalogue();
       _rangeStart = null;
-      if (target != null) {
-        final available = _complete != null
-            ? _orderedForDisplay(_complete!)
-            : (_cachedView || _offline)
-            ? _orderedForDisplay(_cachedTracks())
-            : null;
-        if (available != null) {
-          final tracks = available;
-          final index = tracks.indexWhere((track) {
-            AppLog.instance.trace(
-              "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#1",
-            );
-            return track.id == target.id && track.albumId == widget.albumId;
-          });
-          if (index >= 0) {
-            setState(() {
-              AppLog.instance.trace(
-                "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#2",
-              );
-              _page = index ~/ _pageSize + 1;
-              _total = tracks.length;
-              _visible = tracks
-                  .skip((_page - 1) * _pageSize)
-                  .take(_pageSize)
-                  .toList();
-              _busy = false;
-              _error = null;
-            });
-            _revealTarget(target, generation);
-            return;
-          }
-        }
-      }
       if (_offline) {
         final tracks = _orderedForDisplay(_cachedTracks());
         if (target != null) {
           final index = tracks.indexWhere((track) {
             AppLog.instance.trace(
-              "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#3",
+              'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#1',
             );
             return track.id == target.id && track.albumId == widget.albumId;
           });
@@ -2767,7 +2722,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
         }
         setState(() {
           AppLog.instance.trace(
-            "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#4",
+            'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#2',
           );
           _showCached(page, orderedTracks: tracks);
         });
@@ -2777,7 +2732,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
       final client = _client, key = _client.cacheIdentity;
       setState(() {
         AppLog.instance.trace(
-          "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#5",
+          'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#3',
         );
 
         _busy = true;
@@ -2786,7 +2741,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
       try {
         final result = await _readCatalogue(client, () {
           AppLog.instance.trace(
-            "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#6",
+            'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#4',
           );
           if (target != null)
             return locateCatalogueTarget(
@@ -2796,7 +2751,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
               ascending: _ascending,
               isCurrent: () {
                 AppLog.instance.trace(
-                  "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#6.closure#1",
+                  'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#4.closure#1',
                 );
                 return _sameAccount(client, key) && generation == _generation;
               },
@@ -2812,7 +2767,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
         if (_sameAccount(client, key) && generation == _generation) {
           setState(() {
             AppLog.instance.trace(
-              "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#7",
+              'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#5',
             );
 
             _offline = false;
@@ -2831,10 +2786,10 @@ class _AlbumPageViewState extends State<AlbumPageView> {
         if (_sameAccount(client, key) && generation == _generation) {
           setState(() {
             AppLog.instance.trace(
-              "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#8",
+              'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#6',
             );
 
-            if (target == null || _album == null) {
+            if (target == null || _album == null || _cachedView) {
               _restoreCache(page: page);
               _offline = _album != null;
             }
@@ -2846,14 +2801,14 @@ class _AlbumPageViewState extends State<AlbumPageView> {
               track,
             ) {
               AppLog.instance.trace(
-                "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#9",
+                'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#7',
               );
               return track.id == target.id && track.albumId == widget.albumId;
             });
             if (index >= 0) {
               setState(() {
                 AppLog.instance.trace(
-                  "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#10",
+                  'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#8',
                 );
                 _showCached(index ~/ _pageSize + 1);
               });
@@ -2865,7 +2820,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
         if (mounted && generation == _generation)
           setState(() {
             AppLog.instance.trace(
-              "lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#11",
+              'lib/pages/catalogue_page.dart::_AlbumPageViewState._loadPage.closure#1.closure#9',
             );
             _busy = false;
           });
@@ -2984,7 +2939,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                         AppLog.instance.trace(
                           "lib/pages/catalogue_page.dart::_AlbumPageViewState._orderControl.closure#1",
                         );
-                        _setOrder(!_ascending);
+                        unawaited(_setOrder(!_ascending));
                       },
                 icon: const AppIcon(Icons.sort_rounded, size: 20),
                 label: Text(
@@ -3020,7 +2975,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                 alignment: Alignment.centerRight,
               ),
               child: Text(
-                '共$_catalogueTotal集⌄',
+                '共$_total集⌄',
                 textAlign: TextAlign.right,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -3214,7 +3169,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                   AppLog.instance.trace(
                     "lib/pages/catalogue_page.dart::_AlbumPageViewState._menu.closure#1.closure#1",
                   );
-                  _openTrackMenu(menuContext, track);
+                  unawaited(_openTrackMenu(menuContext, track));
                 },
         );
       },
@@ -3372,34 +3327,38 @@ class _AlbumPageViewState extends State<AlbumPageView> {
     switch (action) {
       case 'auto':
         final identity = widget.runtime.accounts.primaryAccountId;
-        if (identity != null) _autoDownload(identity);
+        if (identity != null) unawaited(_autoDownload(identity));
       case 'refresh':
         _offline = false;
         _complete = null;
-        _loadPage(1);
-        _loadOverview();
+        unawaited(_loadPage(1));
+        unawaited(_loadOverview());
       case 'tags':
-        showLocalPanel<void>(
-          context: context,
-          title: '专辑标签',
-          builder: (_) {
-            AppLog.instance.trace(
-              "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumAction.closure#1",
-            );
-            return AlbumTagsPage(
-              runtime: widget.runtime,
-              albumId: widget.albumId,
-              albumTitle: _album?.title ?? '',
-              embedded: true,
-            );
-          },
+        unawaited(
+          showLocalPanel<void>(
+            context: context,
+            title: '专辑标签',
+            builder: (_) {
+              AppLog.instance.trace(
+                "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumAction.closure#1",
+              );
+              return AlbumTagsPage(
+                runtime: widget.runtime,
+                albumId: widget.albumId,
+                albumTitle: _album?.title ?? '',
+                embedded: true,
+              );
+            },
+          ),
         );
       case 'settings':
-        showQuickPlaybackSettings(
-          context,
-          widget.runtime,
-          albumId: widget.albumId,
-          albumTitle: _album?.title,
+        unawaited(
+          showQuickPlaybackSettings(
+            context,
+            widget.runtime,
+            albumId: widget.albumId,
+            albumTitle: _album?.title,
+          ),
         );
     }
   }
@@ -3521,7 +3480,8 @@ class _AlbumPageViewState extends State<AlbumPageView> {
         ),
       if (compact)
         (
-          value: '${_count(_albumData['trackCount'] ?? _catalogueTotal)}集',
+          value:
+              '${_count(_albumData['trackCount'] ?? (album.total > 0 ? album.total : _total))}集',
           label: finished == true || finished == 1
               ? '已完结'
               : finished == false || finished == 0
@@ -3736,12 +3696,6 @@ class _AlbumPageViewState extends State<AlbumPageView> {
               client: _client,
               albumId: album.id,
               album: album,
-              onOpenAlbum: (recommended) {
-                AppLog.instance.trace(
-                  "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#6",
-                );
-                return _openAlbum(recommended.id);
-              },
             ),
           ),
         ],
@@ -3750,7 +3704,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         AppLog.instance.trace(
-          "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#7",
+          'lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#6',
         );
         final coverWidget = CoverImage(
           uri: cover,
@@ -3822,16 +3776,16 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                     excludeFromSemantics: true,
                     errorBuilder: (_, _, _) {
                       AppLog.instance.trace(
-                        "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#7.closure#1",
+                        'lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#6.closure#1',
                       );
                       WidgetsBinding.instance.addPostFrameCallback((_) {
                         AppLog.instance.trace(
-                          "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#7.closure#1.closure#1",
+                          'lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#6.closure#1.closure#1',
                         );
                         if (mounted && _posterUrl == poster)
                           setState(() {
                             AppLog.instance.trace(
-                              "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#7.closure#1.closure#1.closure#1",
+                              'lib/pages/catalogue_page.dart::_AlbumPageViewState._albumHero.closure#6.closure#1.closure#1.closure#1',
                             );
                             _unavailablePoster = poster.toString();
                           });
@@ -3957,7 +3911,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                         AppLog.instance.trace(
                           "lib/pages/catalogue_page.dart::_AlbumPageViewState._selectionControls.closure#1",
                         );
-                        _download();
+                        unawaited(_download());
                       },
                 child: Text('下载所选 (${_selected.length})'),
               ),
@@ -4010,6 +3964,26 @@ class _AlbumPageViewState extends State<AlbumPageView> {
           _error = _safeError(error);
         });
     }
+  }
+
+  Widget _programTileWithProgress(Track track) {
+    AppLog.instance.trace(
+      "lib/pages/catalogue_page.dart::_AlbumPageViewState._programTileWithProgress",
+    );
+    final player = widget.runtime.player;
+    if (player.current?.id != track.id ||
+        player.playbackIdentity != _client.identity) {
+      return _programTile(track);
+    }
+    return StreamBuilder<void>(
+      stream: player.progressChanges,
+      builder: (context, snapshot) {
+        AppLog.instance.trace(
+          "lib/pages/catalogue_page.dart::_AlbumPageViewState._programTileWithProgress.closure#1",
+        );
+        return _programTile(track);
+      },
+    );
   }
 
   Widget _programTile(Track track) {
@@ -4133,7 +4107,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
               AppLog.instance.trace(
                 "lib/pages/catalogue_page.dart::_AlbumPageViewState._programTile.closure#4",
               );
-              _playSafely(track);
+              unawaited(_playSafely(track));
             },
     );
   }
@@ -4251,7 +4225,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                               AppLog.instance.trace(
                                 "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumContent.closure#1",
                               );
-                              _loadPage(1, target: target);
+                              unawaited(_loadPage(1, target: target));
                             },
                       child: const Text('重新定位'),
                     ),
@@ -4266,7 +4240,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                     child: Align(
                       alignment: Alignment.centerLeft,
                       child: Text(
-                        '第$_rangeStart–${(_rangeStart! + _pageSize - 1).clamp(1, _catalogueTotal)}集',
+                        '第$_rangeStart–${(_rangeStart! + _pageSize - 1).clamp(1, _total)}集',
                         style: const TextStyle(color: Color(0xffff414a)),
                       ),
                     ),
@@ -4298,7 +4272,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
                                   AppLog.instance.trace(
                                     "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumContent.closure#2",
                                   );
-                                  _loadPage(_page);
+                                  unawaited(_loadPage(_page));
                                 },
                           child: const Text('重新加载'),
                         ),
@@ -4325,7 +4299,7 @@ class _AlbumPageViewState extends State<AlbumPageView> {
               AppLog.instance.trace(
                 "lib/pages/catalogue_page.dart::_AlbumPageViewState._albumContent.closure#3",
               );
-              return _programTile(_visible[index]);
+              return _programTileWithProgress(_visible[index]);
             },
           ),
           if (!_busy && _visible.isEmpty && album != null)
@@ -4596,7 +4570,7 @@ class _FavoriteMenuItemState extends State<_FavoriteMenuItem> {
   }
 }
 
-class CoverImage extends StatelessWidget {
+class CoverImage extends StatefulWidget {
   const CoverImage({
     required this.uri,
     this.localPath,
@@ -4608,62 +4582,94 @@ class CoverImage extends StatelessWidget {
   final Uri? uri;
   final double size;
   final bool downloaded;
+
+  @override
+  State<CoverImage> createState() {
+    AppLog.instance.trace(
+      "lib/pages/catalogue_page.dart::CoverImage.createState",
+    );
+    return _CoverImageState();
+  }
+}
+
+class _CoverImageState extends State<CoverImage> {
+  String? _failedLocalPath;
+
+  @override
+  void didUpdateWidget(covariant CoverImage oldWidget) {
+    AppLog.instance.trace(
+      "lib/pages/catalogue_page.dart::_CoverImageState.didUpdateWidget",
+    );
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.localPath != widget.localPath ||
+        oldWidget.uri != widget.uri ||
+        oldWidget.downloaded != widget.downloaded) {
+      _failedLocalPath = null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    AppLog.instance.trace("lib/pages/catalogue_page.dart::CoverImage.build");
+    AppLog.instance.trace(
+      "lib/pages/catalogue_page.dart::_CoverImageState.build",
+    );
 
     if (MediaQuery.sizeOf(context).width < 320) return const SizedBox.shrink();
+    final localPath = widget.localPath;
+    final network = widget.uri == null
+        ? const AppIcon(Icons.album_outlined)
+        : Image(
+            image: LoggedNetworkImage(widget.uri.toString()),
+            fit: BoxFit.cover,
+            frameBuilder: (_, child, frame, synchronous) {
+              AppLog.instance.trace(
+                "lib/pages/catalogue_page.dart::_CoverImageState.build.closure#1",
+              );
+              return frame != null || synchronous
+                  ? child
+                  : const AppIcon(Icons.album_outlined);
+            },
+            errorBuilder: (_, _, _) {
+              AppLog.instance.trace(
+                "lib/pages/catalogue_page.dart::_CoverImageState.build.closure#2",
+              );
+              return const AppIcon(Icons.album_outlined);
+            },
+          );
     return Stack(
       children: [
         ClipRRect(
           borderRadius: BorderRadius.circular(8),
           child: SizedBox(
-            width: size,
-            height: size,
+            width: widget.size,
+            height: widget.size,
             child: ColoredBox(
               color: Theme.of(context).colorScheme.surfaceContainerHighest,
-              child: localPath != null
+              child: localPath != null && localPath != _failedLocalPath
                   ? Image.file(
-                      File(localPath!),
+                      File(localPath),
                       fit: BoxFit.cover,
                       errorBuilder: (_, error, stack) {
                         AppLog.instance.trace(
-                          "lib/pages/catalogue_page.dart::CoverImage.build.closure#1",
+                          "lib/pages/catalogue_page.dart::_CoverImageState.build.closure#3",
                         );
-
-                        _recordCatalogueError(
-                          'Cached cover load failed',
-                          error,
-                          stack ?? StackTrace.current,
-                          recoverable: true,
-                        );
-                        return const AppIcon(Icons.album_outlined);
+                        if (_failedLocalPath != localPath) {
+                          _failedLocalPath = localPath;
+                          _recordCatalogueError(
+                            'Cached cover load failed',
+                            error,
+                            stack ?? StackTrace.current,
+                            recoverable: true,
+                          );
+                        }
+                        return network;
                       },
                     )
-                  : uri == null
-                  ? const AppIcon(Icons.album_outlined)
-                  : Image(
-                      image: LoggedNetworkImage(uri.toString()),
-                      fit: BoxFit.cover,
-                      frameBuilder: (_, child, frame, synchronous) {
-                        AppLog.instance.trace(
-                          "lib/pages/catalogue_page.dart::CoverImage.build.closure#2",
-                        );
-                        return frame != null || synchronous
-                            ? child
-                            : const AppIcon(Icons.album_outlined);
-                      },
-                      errorBuilder: (_, _, _) {
-                        AppLog.instance.trace(
-                          "lib/pages/catalogue_page.dart::CoverImage.build.closure#3",
-                        );
-                        return const AppIcon(Icons.album_outlined);
-                      },
-                    ),
+                  : network,
             ),
           ),
         ),
-        if (downloaded)
+        if (widget.downloaded)
           Positioned(
             right: 2,
             bottom: 2,

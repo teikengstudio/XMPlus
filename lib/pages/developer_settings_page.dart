@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -47,7 +48,7 @@ class _DeveloperSettingsPageState extends State<DeveloperSettingsPage> {
     );
 
     super.initState();
-    _refresh();
+    unawaited(_refresh());
   }
 
   Future<void> _refresh() {
@@ -405,7 +406,9 @@ class _DeveloperSettingsPageState extends State<DeveloperSettingsPage> {
                                       );
 
                                       if (level != null)
-                                        _save('logLevel', level.name);
+                                        unawaited(
+                                          _save('logLevel', level.name),
+                                        );
                                     },
                             ),
                           ),
@@ -458,7 +461,7 @@ class _DeveloperSettingsPageState extends State<DeveloperSettingsPage> {
                                       AppLog.instance.trace(
                                         "lib/pages/developer_settings_page.dart::_DeveloperSettingsPageState.build.closure#1.closure#1.closure#3",
                                       );
-                                      _export(clipboard: false);
+                                      unawaited(_export(clipboard: false));
                                     },
                               icon: const AppIcon(Icons.save_alt),
                               label: const Text('导出到文件'),
@@ -470,7 +473,7 @@ class _DeveloperSettingsPageState extends State<DeveloperSettingsPage> {
                                       AppLog.instance.trace(
                                         "lib/pages/developer_settings_page.dart::_DeveloperSettingsPageState.build.closure#1.closure#1.closure#4",
                                       );
-                                      _export(clipboard: true);
+                                      unawaited(_export(clipboard: true));
                                     },
                               icon: const AppIcon(Icons.copy_outlined),
                               label: const Text('复制到剪贴板'),
@@ -513,7 +516,7 @@ class _DeveloperSettingsPageState extends State<DeveloperSettingsPage> {
                             AppLog.instance.trace(
                               "lib/pages/developer_settings_page.dart::_DeveloperSettingsPageState.build.closure#1.closure#1.closure#5",
                             );
-                            _save('promptLogUpload', value);
+                            unawaited(_save('promptLogUpload', value));
                           },
                   ),
                 ),

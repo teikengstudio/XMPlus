@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../common/widgets/app_icon.dart';
@@ -62,7 +64,7 @@ class PlaybackSkipButton extends StatelessWidget {
               AppLog.instance.trace(
                 "lib/pages/playback_skip_control.dart::PlaybackSkipButton.build.closure#1.closure#1",
               );
-              showSkipSegmentsSettings(context, runtime);
+              unawaited(showSkipSegmentsSettings(context, runtime));
             };
         final icon = AppIcon(
           Icons.fast_forward_rounded,

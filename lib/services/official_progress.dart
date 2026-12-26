@@ -78,6 +78,7 @@ class OfficialProgress {
   final Map<String, _Session> _sessions = {};
   final Map<String, (double, int)> _observed = {};
   Future<void>? _running;
+  Timer? _retryTimer;
   final Map<String, _SyncState> _syncStates = {};
   bool _closing = false;
 
@@ -99,9 +100,6 @@ class OfficialProgress {
           'history_interrupted',
           'login_required',
           'login_expired',
-          'confirmation_required',
-          'usage_uncertain',
-          'insufficient_quota',
           'cancelled',
           'client_closed',
         }.contains(error.code))
@@ -256,6 +254,8 @@ class OfficialProgress {
     if (client == null) return;
     final state = _syncState(client.identity);
     if (_monotonic() < state.retryAt) return;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _running = AppLog.instance
         .runWithErrorScope(() {
           AppLog.instance.trace(
@@ -279,12 +279,34 @@ class OfficialProgress {
           final client = _client();
           if (_closing || !_enabled() || client == null) return;
           final state = _syncState(client.identity);
-          if (state.error.isNotEmpty || _monotonic() < state.retryAt) return;
+          if (_monotonic() < state.retryAt) {
+            final retryable = _readPending(client.identity).values
+                .whereType<Map>()
+                .any((entry) {
+                  AppLog.instance.trace(
+                    'lib/services/official_progress.dart::OfficialProgress.schedule.closure#2.closure#1',
+                  );
+                  return entry['identity'] == client.identity &&
+                      entry['attempted'] != true;
+                });
+            if (retryable) {
+              _retryTimer?.cancel();
+              _retryTimer = Timer(state.retryAt - _monotonic(), () {
+                AppLog.instance.trace(
+                  'lib/services/official_progress.dart::OfficialProgress.schedule.closure#2.closure#2',
+                );
+                _retryTimer = null;
+                schedule();
+              });
+            }
+            return;
+          }
+          if (state.error.isNotEmpty) return;
           final eligible = _readPending(client.identity).values
               .whereType<Map>()
               .any((entry) {
                 AppLog.instance.trace(
-                  "lib/services/official_progress.dart::OfficialProgress.schedule.closure#2.closure#1",
+                  'lib/services/official_progress.dart::OfficialProgress.schedule.closure#2.closure#3',
                 );
                 return entry['identity'] == client.identity &&
                     entry['attempted'] != true &&
@@ -319,8 +341,8 @@ class OfficialProgress {
     };
   }
 
-  /// Failed/possibly delivered records are never replayed by observation,
-  /// shutdown or restart. Only an explicit retry=true permits re-submission.
+  /// Possibly delivered writes are never replayed by observation or restart.
+  /// Only an explicit retry=true permits re-submission after a POST attempt.
   Future<void> flush({bool retry = false}) {
     AppLog.instance.trace(
       "lib/services/official_progress.dart::OfficialProgress.flush",
@@ -374,21 +396,7 @@ class OfficialProgress {
           if (!retry && raw['attempted'] == true) continue;
           var entry = _copy(raw);
           try {
-            // Mark even read failures: only explicit retry may repeat this entry.
-            final marked = await _stateLock.synchronized(() async {
-              AppLog.instance.trace(
-                "lib/services/official_progress.dart::OfficialProgress.flush.closure#1.closure#1.closure#1",
-              );
-
-              final current = _copy(_readPending(identity));
-              if (jsonEncode(current[key]) != jsonEncode(entry)) return false;
-              entry = {...entry, 'attempted': true};
-              current[key] = entry;
-              await _savePending(identity, current);
-              return true;
-            });
-            if (!active()) break;
-            if (!marked) continue;
+            // Read-only preflight failures leave this snapshot retryable.
             final track = Track.fromJson(
               entry['track'] as Map<String, dynamic>,
             );
@@ -412,6 +420,21 @@ class OfficialProgress {
               state.retryAt = Duration.zero;
               continue;
             }
+            final marked = await _stateLock.synchronized(() async {
+              AppLog.instance.trace(
+                "lib/services/official_progress.dart::OfficialProgress.flush.closure#1.closure#1.closure#1",
+              );
+
+              if (!active()) return false;
+              final current = _copy(_readPending(identity));
+              if (jsonEncode(current[key]) != jsonEncode(entry)) return false;
+              entry = {...entry, 'attempted': true};
+              current[key] = entry;
+              await _savePending(identity, current);
+              return true;
+            });
+            if (!active()) break;
+            if (!marked) continue;
             await history.sync(track, position, started, ended);
             // Revoking consent blocks new writes, not cleanup of an existing ACK.
             if (!sameClient()) break;
@@ -505,6 +528,7 @@ class OfficialProgress {
     );
 
     _closing = true;
+    _retryTimer?.cancel();
     await _running;
     await flush();
     _sessions.clear();

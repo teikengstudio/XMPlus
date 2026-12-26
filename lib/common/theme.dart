@@ -38,30 +38,25 @@ class AppAppearance extends ChangeNotifier {
     AppLog.instance.trace("lib/common/theme.dart::AppAppearance._load");
 
     final settings = storage.state['settings'] as Map;
-    final value = settings['appearance'] as Map? ?? const {};
-    final mode = value['themeMode'] ?? 'system';
-    _themeMode = ThemeMode.values.firstWhere((item) {
-      AppLog.instance.trace(
-        "lib/common/theme.dart::AppAppearance._load.closure#1",
-      );
-      return item.name == mode;
-    });
-    final color = value['seedColor'] ?? defaultSeedColor;
-    final scale = value['textScale'] ?? 1;
-    final oledBlack = value['oledBlack'] ?? false;
-    if (color is! int ||
-        color < 0 ||
-        color > 0xFFFFFFFF ||
-        scale is! num ||
-        !scale.isFinite ||
-        scale < 0.8 ||
-        scale > 1.5 ||
-        oledBlack is! bool) {
-      throw const FormatException('外观设置无效，请恢复有效备份');
-    }
-    _seedColor = Color(color);
-    _textScale = scale.toDouble();
-    _oledBlack = oledBlack;
+    final stored = settings['appearance'];
+    final value = stored is Map ? stored : const {};
+    _themeMode = switch (value['themeMode']) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+    final color = value['seedColor'];
+    final scale = value['textScale'];
+    final oledBlack = value['oledBlack'];
+    _seedColor = Color(
+      color is int && color >= 0 && color <= 0xFFFFFFFF
+          ? color
+          : defaultSeedColor,
+    );
+    _textScale = scale is num && scale.isFinite && scale >= 0.8 && scale <= 1.5
+        ? scale.toDouble()
+        : 1;
+    _oledBlack = oledBlack is bool ? oledBlack : false;
   }
 
   Future<void> _save(Map<String, dynamic> changes) {
@@ -82,8 +77,9 @@ class AppAppearance extends ChangeNotifier {
           );
 
           final settings = state['settings'] as Map;
+          final stored = settings['appearance'];
           final appearance = Map<String, dynamic>.from(
-            settings['appearance'] as Map? ?? const {},
+            stored is Map ? stored : const {},
           );
           settings['appearance'] = appearance..addAll(changes);
         });
@@ -144,8 +140,8 @@ class AppAppearance extends ChangeNotifier {
     unawaited(_save({'seedColor': value.toARGB32()}));
   }
 
-  set textScale(double value) {
-    AppLog.instance.trace("lib/common/theme.dart::AppAppearance.textScale.set");
+  Future<void> setTextScale(double value) async {
+    AppLog.instance.trace("lib/common/theme.dart::AppAppearance.setTextScale");
 
     if (!value.isFinite || value < 0.8 || value > 1.5) {
       throw RangeError.value(
@@ -155,7 +151,7 @@ class AppAppearance extends ChangeNotifier {
       );
     }
     if (!_pending.containsKey('textScale') && _textScale == value) return;
-    unawaited(_save({'textScale': value}));
+    await _save({'textScale': value});
   }
 
   set oledBlack(bool value) {

@@ -40,6 +40,14 @@ void _recordReviewError(Object error, StackTrace stack) {
   );
 }
 
+XmlyClient _reviewClient(AppRuntime runtime, String? identity) {
+  AppLog.instance.trace('lib/pages/album_reviews_page.dart::_reviewClient');
+  if (identity == null) return runtime.client;
+  return runtime.accounts.accountIds.contains(identity)
+      ? runtime.accounts.clientFor(identity)
+      : runtime.anonymous;
+}
+
 class AlbumReviewsPage extends StatefulWidget {
   const AlbumReviewsPage({
     required this.runtime,
@@ -77,6 +85,7 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
   Completer<void>? _cancelled, _panelCancelled;
   int _generation = 0, _failedPage = 1;
   bool _busy = false, _failed = false, _newest = false;
+  bool _unavailable = false;
 
   @override
   void initState() {
@@ -84,7 +93,7 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
       'lib/pages/album_reviews_page.dart::_AlbumReviewsPageState.initState',
     );
     super.initState();
-    _client = widget.runtime.client;
+    _client = _reviewClient(widget.runtime, widget.accountIdentity);
     widget.runtime.addListener(_runtimeChanged);
     unawaited(_load(1));
   }
@@ -100,6 +109,7 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
       widget.runtime.addListener(_runtimeChanged);
     }
     if (oldWidget.albumId != widget.albumId ||
+        oldWidget.accountIdentity != widget.accountIdentity ||
         oldWidget.runtime != widget.runtime) {
       _reset();
     }
@@ -109,7 +119,8 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
     AppLog.instance.trace(
       'lib/pages/album_reviews_page.dart::_AlbumReviewsPageState._runtimeChanged',
     );
-    if (!identical(_client, widget.runtime.client)) _reset();
+    final client = _reviewClient(widget.runtime, widget.accountIdentity);
+    if (!identical(_client, client)) _reset();
   }
 
   void _reset() {
@@ -121,7 +132,7 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
     _cancelled = null;
     _panelCancelled?.complete();
     _panelCancelled = null;
-    _client = widget.runtime.client;
+    _client = _reviewClient(widget.runtime, widget.accountIdentity);
     _result = null;
     unawaited(_load(1));
   }
@@ -141,6 +152,7 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
       );
       _busy = true;
       _failed = false;
+      _unavailable = false;
       _failedPage = page;
     });
     try {
@@ -178,7 +190,10 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
       if (!mounted ||
           generation != _generation ||
           albumId != widget.albumId ||
-          !identical(client, widget.runtime.client))
+          !identical(
+            client,
+            _reviewClient(widget.runtime, widget.accountIdentity),
+          ))
         return;
       final changedPage = _result?.page != result.page;
       setState(() {
@@ -190,12 +205,16 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
       if (changedPage && _scroll.hasClients) _scroll.jumpTo(0);
     } catch (error, stack) {
       if (!mounted || generation != _generation) return;
-      _recordReviewError(error, stack);
+      final unavailable =
+          error is XmlyException && error.code == 'reviews_unavailable';
+      if (!unavailable) _recordReviewError(error, stack);
       setState(() {
         AppLog.instance.trace(
           'lib/pages/album_reviews_page.dart::_AlbumReviewsPageState._load.closure#4',
         );
-        _failed = true;
+        _unavailable = unavailable;
+        _failed = !unavailable;
+        if (unavailable) _result = null;
       });
     } finally {
       if (identical(_cancelled, cancelled)) _cancelled = null;
@@ -240,6 +259,7 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
     _panelCancelled?.complete();
     final cancelled = _panelCancelled = Completer<void>();
     final runtime = widget.runtime, albumId = widget.albumId;
+    final accountIdentity = widget.accountIdentity;
     try {
       await showLocalPanel<void>(
         context: context,
@@ -252,6 +272,7 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
           );
           return _ReviewReplies(
             runtime: runtime,
+            accountIdentity: accountIdentity,
             albumId: albumId,
             review: review,
             invalidated: cancelled.future,
@@ -392,6 +413,11 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
                               ],
                             ),
                           ],
+                          if (_unavailable)
+                            const Padding(
+                              padding: EdgeInsets.all(24),
+                              child: Center(child: Text('此专辑暂不支持评价')),
+                            ),
                           if (_failed)
                             _ReviewFailure(
                               onRetry: () {
@@ -444,7 +470,10 @@ class _AlbumReviewsPageState extends State<AlbumReviewsPage> {
                                 style: TextButton.styleFrom(
                                   minimumSize: const Size(48, 48),
                                 ),
-                                icon: const AppIcon(Icons.expand_more, size: 18),
+                                icon: const AppIcon(
+                                  Icons.expand_more,
+                                  size: 18,
+                                ),
                                 label: Text(
                                   review.replyCount > 0
                                       ? '共${review.replyCount}条回复'
@@ -628,12 +657,14 @@ class _ReviewOverview extends StatelessWidget {
 class _ReviewReplies extends StatefulWidget {
   const _ReviewReplies({
     required this.runtime,
+    this.accountIdentity,
     required this.albumId,
     required this.review,
     required this.invalidated,
     required this.onAuthor,
   });
   final AppRuntime runtime;
+  final String? accountIdentity;
   final String albumId;
   final AlbumReview review;
   final Future<void> invalidated;
@@ -655,6 +686,7 @@ class _ReviewRepliesState extends State<_ReviewReplies> {
   late XmlyClient _client;
   int _generation = 0, _failedPage = 1;
   bool _busy = false, _failed = false, _invalidated = false;
+  bool _unavailable = false;
 
   @override
   void initState() {
@@ -662,7 +694,7 @@ class _ReviewRepliesState extends State<_ReviewReplies> {
       'lib/pages/album_reviews_page.dart::_ReviewRepliesState.initState',
     );
     super.initState();
-    _client = widget.runtime.client;
+    _client = _reviewClient(widget.runtime, widget.accountIdentity);
     widget.runtime.addListener(_runtimeChanged);
     _watchInvalidation();
     unawaited(_load(1));
@@ -705,7 +737,8 @@ class _ReviewRepliesState extends State<_ReviewReplies> {
     AppLog.instance.trace(
       'lib/pages/album_reviews_page.dart::_ReviewRepliesState._runtimeChanged',
     );
-    if (!identical(_client, widget.runtime.client)) _invalidate();
+    final client = _reviewClient(widget.runtime, widget.accountIdentity);
+    if (!identical(_client, client)) _invalidate();
   }
 
   @override
@@ -720,12 +753,13 @@ class _ReviewRepliesState extends State<_ReviewReplies> {
     }
     if (oldWidget.albumId != widget.albumId ||
         oldWidget.review.id != widget.review.id ||
+        oldWidget.accountIdentity != widget.accountIdentity ||
         oldWidget.runtime != widget.runtime ||
         oldWidget.invalidated != widget.invalidated) {
       _generation++;
       _cancelled?.complete();
       _cancelled = null;
-      _client = widget.runtime.client;
+      _client = _reviewClient(widget.runtime, widget.accountIdentity);
       _result = null;
       _invalidated = false;
       _watchInvalidation();
@@ -748,6 +782,7 @@ class _ReviewRepliesState extends State<_ReviewReplies> {
       );
       _busy = true;
       _failed = false;
+      _unavailable = false;
       _failedPage = page;
     });
     try {
@@ -787,7 +822,10 @@ class _ReviewRepliesState extends State<_ReviewReplies> {
           _invalidated ||
           widget.albumId != albumId ||
           widget.review.id != rootId ||
-          !identical(client, widget.runtime.client))
+          !identical(
+            client,
+            _reviewClient(widget.runtime, widget.accountIdentity),
+          ))
         return;
       if ((result.root != null && result.root!.id != rootId) ||
           result.replies.any((reply) {
@@ -808,12 +846,16 @@ class _ReviewRepliesState extends State<_ReviewReplies> {
       if (changedPage && _scroll.hasClients) _scroll.jumpTo(0);
     } catch (error, stack) {
       if (!mounted || generation != _generation || _invalidated) return;
-      _recordReviewError(error, stack);
+      final unavailable =
+          error is XmlyException && error.code == 'reviews_unavailable';
+      if (!unavailable) _recordReviewError(error, stack);
       setState(() {
         AppLog.instance.trace(
           'lib/pages/album_reviews_page.dart::_ReviewRepliesState._load.closure#5',
         );
-        _failed = true;
+        _unavailable = unavailable;
+        _failed = !unavailable;
+        if (unavailable) _result = null;
       });
     } finally {
       if (identical(_cancelled, cancelled)) _cancelled = null;
@@ -882,6 +924,11 @@ class _ReviewRepliesState extends State<_ReviewReplies> {
                 style: Theme.of(context).textTheme.titleMedium,
               ),
               const SizedBox(height: 12),
+              if (_unavailable)
+                const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(child: Text('此专辑暂不支持评价')),
+                ),
               if (_failed)
                 _ReviewFailure(
                   onRetry: () {
@@ -1228,7 +1275,11 @@ class _ReviewContentState extends State<_ReviewContent> {
                     IconButton(
                       tooltip: '复制全文',
                       onPressed: _copy,
-                      icon: AppIcon(Icons.copy_outlined, size: 16, color: muted),
+                      icon: AppIcon(
+                        Icons.copy_outlined,
+                        size: 16,
+                        color: muted,
+                      ),
                     ),
                   ],
                 ),

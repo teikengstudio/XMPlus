@@ -306,8 +306,8 @@ $blockers = New-Object 'System.Collections.Generic.List[string]'
 # Admission binds runtime hashes to exact source locks and build recipe; relink objects are local-only.
 if ($ReplaceLocalCandidate -and -not $LocalCandidate) { throw '-ReplaceLocalCandidate requires -LocalCandidate.' }
 $sdk = Read-Json (Join-Path $SdkRoot 'bin\cache\flutter.version.json')
-if ($sdk.frameworkVersion -ne '3.47.9' -or $sdk.dartSdkVersion -ne '3.13.7') {
-    throw 'Required SDK: Flutter 3.47.9 / Dart 3.13.7. Update the selected SDK before packaging.'
+if ($sdk.frameworkVersion -ne '3.50.4' -or $sdk.dartSdkVersion -ne '3.14.4') {
+    throw 'Required SDK: Flutter 3.50.4 / Dart 3.14.4. Update the selected SDK before packaging.'
 }
 $pubspec = [IO.File]::ReadAllText((Join-Path $ProjectRoot 'pubspec.yaml'), [Text.Encoding]::UTF8)
 $versionMatch = [regex]::Match($pubspec, '(?m)^version:[ \t]*(?<version>(?<release>(?<core>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?)\+[0-9]+)[ \t]*\r?$')

@@ -62,6 +62,7 @@ Future<void> main(List<String> arguments) async {
             defaultTargetPlatform == TargetPlatform.macOS ||
             defaultTargetPlatform == TargetPlatform.linux)) {
       await windowManager.ensureInitialized();
+      await windowManager.setPreventClose(true);
       if (defaultTargetPlatform == TargetPlatform.windows) {
         await windowManager.waitUntilReadyToShow(
           const WindowOptions(

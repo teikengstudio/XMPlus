@@ -41,6 +41,8 @@ class AppIcon extends Icon {
         child: SizedBox.square(dimension: iconSize),
       );
     }
+    final paths = _pathsFor(data);
+    if (paths == null) return super.build(context);
     final iconColor = color ?? theme.color!;
     return Semantics(
       label: semanticLabel,
@@ -52,6 +54,7 @@ class AppIcon extends Icon {
               dimension: iconSize,
               child: _VectorIcon(
                 icon: data,
+                paths: paths,
                 color: iconColor.withValues(
                   alpha: iconColor.a * (theme.opacity ?? 1),
                 ),
@@ -70,14 +73,14 @@ class AppIcon extends Icon {
 
 final _pathCache = <IconData, List<Path>>{};
 
-List<Path> _pathsFor(IconData icon) {
+List<Path>? _pathsFor(IconData icon) {
   AppLog.instance.trace('lib/common/widgets/app_icon.dart::_pathsFor');
   final cached = _pathCache[icon];
   if (cached != null) return cached;
   final geometry = appIconPaths[icon];
-  assert(geometry != null, 'Missing AppIcon vector geometry for $icon');
+  if (geometry == null) return null;
   final paths = <Path>[];
-  for (final commands in geometry!) {
+  for (final commands in geometry) {
     final path = Path();
     var i = 0;
     while (i < commands.length) {
@@ -170,12 +173,14 @@ class _VectorIcon extends StatefulWidget {
   const _VectorIcon({
     required this.icon,
     required this.color,
+    required this.paths,
     required this.shadows,
     required this.blendMode,
     required this.mirrored,
   });
 
   final IconData icon;
+  final List<Path> paths;
   final Color color;
   final List<Shadow>? shadows;
   final BlendMode blendMode;
@@ -287,7 +292,7 @@ class _VectorIconState extends State<_VectorIcon>
       onPointerCancel: _pointerEnd,
       child: CustomPaint(
         painter: _VectorIconPainter(
-          paths: _pathsFor(widget.icon),
+          paths: widget.paths,
           playback: _pausedShape(widget.icon) != null,
           playbackPaths: _playbackPaths,
           color: widget.color,

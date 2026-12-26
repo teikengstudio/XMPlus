@@ -20,9 +20,6 @@ import java.io.FileDescriptor
 import java.io.EOFException
 import java.io.FileInputStream
 import java.io.OutputStream
-import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AudioServiceActivity() {
@@ -30,8 +27,6 @@ class MainActivity : AudioServiceActivity() {
     private var pendingLogExport: LogExport? = null
     private val updatePermissionRequest = 2104
     private var pendingUpdate: Pair<File, MethodChannel.Result>? = null
-    private val hashJobs = ConcurrentHashMap<String, AtomicBoolean>()
-    private val hashWorkers = Executors.newFixedThreadPool(2)
 
     private class LogExport(
         val result: MethodChannel.Result,
@@ -175,55 +170,6 @@ class MainActivity : AudioServiceActivity() {
                     } catch (error: Exception) {
                         result.error("atomic_commit", "文件安全提交失败，源缓存已保留：${error.message}", null)
                     }
-                }
-            }
-        MethodChannel(messenger, "teikengstudio.xmplus/hash")
-            .setMethodCallHandler { call, result ->
-                val id = call.argument<String>("id")
-                if (id == null) {
-                    result.error("media_hash", "Missing hash job ID", null)
-                } else if (call.method == "cancel") {
-                    hashJobs[id]?.set(true)
-                    result.success(null)
-                } else if (call.method == "file" || call.method == "bytes") {
-                    if (hashWorkers.isShutdown) {
-                        result.error("media_hash", "Hash worker is shutting down", null)
-                        return@setMethodCallHandler
-                    }
-                    val cancelled = AtomicBoolean(false)
-                    hashJobs[id] = cancelled
-                    hashWorkers.execute {
-                        try {
-                            val digest = MessageDigest.getInstance("SHA-256")
-                            if (call.method == "file") {
-                                val file = File(requireNotNull(call.argument<String>("path")))
-                                require(file.isAbsolute && file.isFile) { "Hash source must be a file" }
-                                FileInputStream(file).use { input ->
-                                    val buffer = ByteArray(64 * 1024)
-                                    while (true) {
-                                        check(!cancelled.get()) { "Hash cancelled" }
-                                        val count = input.read(buffer)
-                                        if (count < 0) break
-                                        digest.update(buffer, 0, count)
-                                    }
-                                }
-                            } else {
-                                val bytes = requireNotNull(call.argument<ByteArray>("bytes"))
-                                require(bytes.size <= 1024 * 1024) { "Hash block exceeds one MiB" }
-                                check(!cancelled.get()) { "Hash cancelled" }
-                                digest.update(bytes)
-                            }
-                            check(!cancelled.get()) { "Hash cancelled" }
-                            val value = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-                            runOnUiThread { result.success(value) }
-                        } catch (error: Exception) {
-                            runOnUiThread { result.error("media_hash", error.message, null) }
-                        } finally {
-                            hashJobs.remove(id)
-                        }
-                    }
-                } else {
-                    result.notImplemented()
                 }
             }
     }
@@ -427,9 +373,6 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun onDestroy() {
-        for (cancelled in hashJobs.values) cancelled.set(true)
-        // Drain queued jobs as cancelled so each Dart result is completed.
-        hashWorkers.shutdown()
         pendingUpdate?.second?.error("update_install", "安装授权已中断，请重试", null)
         pendingUpdate = null
         pendingLogExport?.let {

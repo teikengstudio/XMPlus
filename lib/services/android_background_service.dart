@@ -32,17 +32,32 @@ class AndroidBackgroundService with WidgetsBindingObserver {
 
       if (!Platform.isAndroid) throw UnsupportedError('仅支持 Android 后台下载');
       final service = AndroidBackgroundService._(downloads);
-      _channel.setMethodCallHandler(service._receiveNativeEvent);
-      WidgetsBinding.instance.addObserver(service);
-      service._subscription = downloads.changes.listen((_) {
-        AppLog.instance.trace(
-          "lib/services/android_background_service.dart::AndroidBackgroundService.start.closure#1.closure#1",
-        );
+      try {
+        _channel.setMethodCallHandler(service._receiveNativeEvent);
+        WidgetsBinding.instance.addObserver(service);
+        service._subscription = downloads.changes.listen((_) {
+          AppLog.instance.trace(
+            "lib/services/android_background_service.dart::AndroidBackgroundService.start.closure#1.closure#1",
+          );
+          service._observe();
+        });
         service._observe();
-      });
-      service._observe();
-      await service._queue;
-      return service;
+        await service._queue;
+        return service;
+      } catch (failure, stack) {
+        try {
+          await service.close();
+        } catch (cleanupFailure, cleanupStack) {
+          AppLog.instance.write(
+            AppLogLevel.warning,
+            'android_background_service',
+            'Cleaning up failed download background startup failed',
+            error: cleanupFailure,
+            stackTrace: cleanupStack,
+          );
+        }
+        Error.throwWithStackTrace(failure, stack);
+      }
     });
   }
 
@@ -128,7 +143,14 @@ class AndroidBackgroundService with WidgetsBindingObserver {
 
       _channelEvent('MethodChannel call', method, arguments: arguments);
       try {
-        final result = await _channel.invokeMethod<T>(method, arguments);
+        final response = _channel.invokeMethod<T>(method, arguments);
+        // A user-controlled permission dialog ends on its callback or close.
+        final interactive =
+            method == 'downloadNotificationPermission' &&
+            arguments?['request'] == true;
+        final result = await (interactive
+            ? response
+            : response.timeout(const Duration(seconds: 10)));
         _channelEvent('MethodChannel result', method, result: result);
         return result;
       } catch (failure, stack) {
@@ -171,6 +193,7 @@ class AndroidBackgroundService with WidgetsBindingObserver {
 
   final DownloadService _downloads;
   final Stopwatch _clock = Stopwatch()..start();
+  final Completer<void> _closing = Completer<void>();
   StreamSubscription<void>? _subscription;
   Timer? _progressTimer;
   Future<void> _queue = Future<void>.value();
@@ -181,6 +204,7 @@ class AndroidBackgroundService with WidgetsBindingObserver {
       );
 
       _closed = true;
+      _closing.complete();
       WidgetsBinding.instance.removeObserver(this);
       _progressTimer?.cancel();
     },
@@ -191,11 +215,21 @@ class AndroidBackgroundService with WidgetsBindingObserver {
 
       await _subscription?.cancel();
     },
-    () {
+    () async {
       AppLog.instance.trace(
         "lib/services/android_background_service.dart::AndroidBackgroundService._closeSteps.closure#3",
       );
-      return _queue;
+      try {
+        await _queue;
+      } catch (failure, stack) {
+        AppLog.instance.write(
+          AppLogLevel.warning,
+          'android_background_service',
+          'Draining failed download background synchronization',
+          error: failure,
+          stackTrace: stack,
+        );
+      }
     },
     () async {
       AppLog.instance.trace(
@@ -243,6 +277,7 @@ class AndroidBackgroundService with WidgetsBindingObserver {
         .join('|');
     if (key != _stateKey) {
       _stateKey = key;
+      _failed = false;
       _progressTimer?.cancel();
       _progressTimer = null;
       _enqueue();
@@ -291,6 +326,9 @@ class AndroidBackgroundService with WidgetsBindingObserver {
 
     if (state == AppLifecycleState.resumed && !_closed) {
       _failed = false;
+      _timedOut = false;
+      _progressTimer?.cancel();
+      _progressTimer = null;
       _permission = false; // Re-read permission changed in Android settings.
       _enqueue();
     }
@@ -318,10 +356,22 @@ class AndroidBackgroundService with WidgetsBindingObserver {
           final foreground =
               WidgetsBinding.instance.lifecycleState ==
               AppLifecycleState.resumed;
+          final requestPermission = foreground && !_askedPermission;
+          final permission = _invoke<bool>('downloadNotificationPermission', {
+            'request': requestPermission,
+          });
           _permission =
-              await _invoke<bool>('downloadNotificationPermission', {
-                'request': foreground && !_askedPermission,
-              }) ??
+              await (requestPermission
+                  ? Future.any<bool?>([
+                      permission,
+                      _closing.future.then<bool?>((_) {
+                        AppLog.instance.trace(
+                          'lib/services/android_background_service.dart::AndroidBackgroundService._sync.closure#1.closure#1',
+                        );
+                        return false;
+                      }),
+                    ])
+                  : permission) ??
               false;
           if (foreground) _askedPermission = true;
           if (_closed) return;
@@ -341,7 +391,7 @@ class AndroidBackgroundService with WidgetsBindingObserver {
         final state = tasks
             .map((task) {
               AppLog.instance.trace(
-                "lib/services/android_background_service.dart::AndroidBackgroundService._sync.closure#1.closure#1",
+                'lib/services/android_background_service.dart::AndroidBackgroundService._sync.closure#1.closure#2',
               );
               return '${task.id}:${task.state.name}';
             })
@@ -350,7 +400,7 @@ class AndroidBackgroundService with WidgetsBindingObserver {
         if (_started && state == _publishedState && remaining > 0) {
           _progressTimer ??= Timer(Duration(milliseconds: remaining), () {
             AppLog.instance.trace(
-              "lib/services/android_background_service.dart::AndroidBackgroundService._sync.closure#1.closure#2",
+              'lib/services/android_background_service.dart::AndroidBackgroundService._sync.closure#1.closure#3',
             );
 
             _progressTimer = null;
@@ -360,7 +410,7 @@ class AndroidBackgroundService with WidgetsBindingObserver {
         }
         final processing = tasks.any((task) {
           AppLog.instance.trace(
-            "lib/services/android_background_service.dart::AndroidBackgroundService._sync.closure#1.closure#3",
+            'lib/services/android_background_service.dart::AndroidBackgroundService._sync.closure#1.closure#4',
           );
           return task.state == DownloadState.processing;
         });
@@ -400,6 +450,7 @@ class AndroidBackgroundService with WidgetsBindingObserver {
         _publishedAt = _clock.elapsedMilliseconds;
         error.value = null;
       } catch (failure, stack) {
+        if (_closed) return;
         if (!AppLog.instance.errorWasRecorded(failure)) {
           AppLog.instance.write(
             AppLogLevel.error,
@@ -440,6 +491,17 @@ class AndroidBackgroundService with WidgetsBindingObserver {
               library: 'android_background_service',
             ),
           );
+        }
+        if (!_closed && !_timedOut && _active.isNotEmpty) {
+          _progressTimer?.cancel();
+          _progressTimer = Timer(const Duration(seconds: 30), () {
+            AppLog.instance.trace(
+              "lib/services/android_background_service.dart::AndroidBackgroundService._sync.closure#1.closure#5",
+            );
+            _progressTimer = null;
+            _failed = false;
+            _enqueue();
+          });
         }
       }
     });

@@ -37,47 +37,75 @@ class SystemMediaService extends BaseAudioHandler {
       if (!Platform.isAndroid && !Platform.isWindows) {
         throw UnsupportedError('系统媒体控制仅支持 Android 和 Windows');
       }
-      if (Platform.isWindows) WindowsAudioServicePlatform.registerWith();
+      if (Platform.isWindows) {
+        WindowsAudioServicePlatform.registerWith();
+      } else {
+        AudioServicePlatform.instance = _BoundedAudioServicePlatform(
+          AudioServicePlatform.instance,
+        );
+      }
       final handler = SystemMediaService._(player, albumCache, commandsAllowed);
-      await AudioService.init<SystemMediaService>(
-        builder: () {
+      try {
+        await AudioService.init<SystemMediaService>(
+          builder: () {
+            AppLog.instance.trace(
+              "lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#1",
+            );
+            if (handler._closed) throw StateError('系统媒体控制已关闭');
+            return handler;
+          },
+          config: const AudioServiceConfig(
+            androidNotificationChannelId: 'teikengstudio.xmplus.playback',
+            androidNotificationChannelName: '声音播放',
+            androidNotificationIcon: 'drawable/ic_media_notification',
+            androidNotificationOngoing: false,
+            androidStopForegroundOnPause: false,
+          ),
+        ).timeout(const Duration(seconds: 15));
+        handler._playerEvents = player.changes.listen((_) {
           AppLog.instance.trace(
-            "lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#1",
+            "lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#2",
           );
-          return handler;
-        },
-        config: const AudioServiceConfig(
-          androidNotificationChannelId: 'teikengstudio.xmplus.playback',
-          androidNotificationChannelName: '声音播放',
-          androidNotificationIcon: 'drawable/ic_media_notification',
-          androidNotificationOngoing: false,
-          androidStopForegroundOnPause: false,
-        ),
-      );
-      handler._playerEvents = player.changes.listen((_) {
-        AppLog.instance.trace(
-          "lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#2",
+          handler._sync();
+        });
+        handler._playerProgressEvents = player.progressChanges.listen((_) {
+          AppLog.instance.trace(
+            'lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#3',
+          );
+          handler._sync();
+        });
+        albumCache.addListener(handler._sync);
+        handler._platformErrors = AudioService.asyncError.listen(
+          (failure) {
+            AppLog.instance.trace(
+              'lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#4',
+            );
+            unawaited(handler._platformError(failure));
+          },
+          onError: (Object failure, StackTrace stack) {
+            AppLog.instance.trace(
+              'lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#5',
+            );
+
+            unawaited(handler._platformError(failure, stack));
+          },
         );
         handler._sync();
-      });
-      albumCache.addListener(handler._sync);
-      handler._platformErrors = AudioService.asyncError.listen(
-        (failure) {
-          AppLog.instance.trace(
-            "lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#3",
+        return handler;
+      } catch (failure, stack) {
+        try {
+          await handler.close();
+        } catch (cleanupFailure, cleanupStack) {
+          AppLog.instance.write(
+            AppLogLevel.warning,
+            'system_media_service',
+            'Cleaning up failed system media startup failed',
+            error: cleanupFailure,
+            stackTrace: cleanupStack,
           );
-          unawaited(handler._platformError(failure));
-        },
-        onError: (Object failure, StackTrace stack) {
-          AppLog.instance.trace(
-            "lib/services/system_media_service.dart::SystemMediaService.start.closure#1.closure#4",
-          );
-
-          unawaited(handler._platformError(failure, stack));
-        },
-      );
-      handler._sync();
-      return handler;
+        }
+        Error.throwWithStackTrace(failure, stack);
+      }
     });
   }
 
@@ -87,6 +115,7 @@ class SystemMediaService extends BaseAudioHandler {
   final Stopwatch _clock = Stopwatch()..start();
   final Set<Future<void>> _pending = {};
   StreamSubscription<void>? _playerEvents;
+  StreamSubscription<void>? _playerProgressEvents;
   StreamSubscription<Object>? _platformErrors;
   late final _closeSteps = CloseSequence([
     () async {
@@ -103,6 +132,7 @@ class SystemMediaService extends BaseAudioHandler {
       );
 
       await _playerEvents?.cancel();
+      await _playerProgressEvents?.cancel();
     },
     () async {
       AppLog.instance.trace(
@@ -147,14 +177,16 @@ class SystemMediaService extends BaseAudioHandler {
       AppLog.instance.trace(
         "lib/services/system_media_service.dart::SystemMediaService._closeSteps.closure#7",
       );
-      return AudioServicePlatform.instance.stopService(
-        const StopServiceRequest(),
-      );
+      final platform = AudioServicePlatform.instance;
+      if (platform is WindowsAudioServicePlatform) return platform.dispose();
+      return platform
+          .stopService(const StopServiceRequest())
+          .timeout(const Duration(seconds: 10));
     },
   ]);
   bool _closed = false, _dismissed = false, _everActive = false;
   Object? _metadataKey, _stateKey;
-  String? _commandError, _nativeError;
+  String? _commandError;
   int _publishedAt = -1000;
   int _commandRecoveryRevision = 0;
 
@@ -177,16 +209,17 @@ class SystemMediaService extends BaseAudioHandler {
       );
 
       if (_closed) return;
+      _metadataKey = null;
+      _stateKey = null;
       final stack =
           sourceStack ?? (failure is Error ? failure.stackTrace : null);
-      _nativeError = '系统媒体控制同步失败，请重新启动应用';
+      const message = '系统媒体控制同步失败，请稍后重试';
       _report(
         failure,
         stack ?? StackTrace.current,
-        _nativeError!,
+        message,
         observerStack: stack == null,
       );
-      _sync();
     });
   }
 
@@ -213,10 +246,6 @@ class SystemMediaService extends BaseAudioHandler {
               'login_required',
               'login_expired',
               'auth_required',
-              'confirmation_required',
-              'confirmation_changed',
-              'usage_uncertain',
-              'insufficient_quota',
               'invalid_album',
               'invalid_page',
               'invalid_feed',
@@ -290,7 +319,7 @@ class SystemMediaService extends BaseAudioHandler {
         _player.playbackRecoveryRevision != _commandRecoveryRevision) {
       _commandError = null;
     }
-    final error = _nativeError ?? _commandError ?? _player.error;
+    final error = _commandError ?? _player.error;
     final active =
         track != null &&
         !_dismissed &&
@@ -556,5 +585,98 @@ class SystemMediaService extends BaseAudioHandler {
       "lib/services/system_media_service.dart::SystemMediaService.close",
     );
     return AppLog.instance.runWithErrorScope(_closeSteps.run);
+  }
+}
+
+/// audio_service pauses its stream consumers while awaiting native replies.
+/// Bound those replies so a missing callback cannot also block stream closure.
+class _BoundedAudioServicePlatform extends AudioServicePlatform {
+  _BoundedAudioServicePlatform(this._delegate) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.new",
+    );
+  }
+
+  final AudioServicePlatform _delegate;
+
+  Future<void> _bounded(Future<void> operation) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform._bounded",
+    );
+    return operation.timeout(const Duration(seconds: 10));
+  }
+
+  @override
+  Future<void> configure(ConfigureRequest request) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.configure",
+    );
+    return _bounded(_delegate.configure(request));
+  }
+
+  @override
+  Future<void> setState(SetStateRequest request) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.setState",
+    );
+    return _bounded(_delegate.setState(request));
+  }
+
+  @override
+  Future<void> setQueue(SetQueueRequest request) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.setQueue",
+    );
+    return _bounded(_delegate.setQueue(request));
+  }
+
+  @override
+  Future<void> setMediaItem(SetMediaItemRequest request) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.setMediaItem",
+    );
+    return _bounded(_delegate.setMediaItem(request));
+  }
+
+  @override
+  Future<void> stopService(StopServiceRequest request) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.stopService",
+    );
+    return _bounded(_delegate.stopService(request));
+  }
+
+  @override
+  Future<void> setAndroidPlaybackInfo(SetAndroidPlaybackInfoRequest request) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.setAndroidPlaybackInfo",
+    );
+    return _bounded(_delegate.setAndroidPlaybackInfo(request));
+  }
+
+  @override
+  Future<void> androidForceEnableMediaButtons(
+    AndroidForceEnableMediaButtonsRequest request,
+  ) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.androidForceEnableMediaButtons",
+    );
+    return _bounded(_delegate.androidForceEnableMediaButtons(request));
+  }
+
+  @override
+  Future<void> notifyChildrenChanged(NotifyChildrenChangedRequest request) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.notifyChildrenChanged",
+    );
+    return _bounded(_delegate.notifyChildrenChanged(request));
+  }
+
+  @override
+  void setHandlerCallbacks(AudioHandlerCallbacks callbacks) {
+    AppLog.instance.trace(
+      "lib/services/system_media_service.dart::_BoundedAudioServicePlatform.setHandlerCallbacks",
+    );
+    _delegate.setHandlerCallbacks(callbacks);
   }
 }

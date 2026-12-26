@@ -56,6 +56,8 @@ class AppLog {
   Future<void>? _initializing;
   Future<void> _work = Future<void>.value();
   Timer? _timer;
+  final _traceWindow = Stopwatch()..start();
+  int _traceCount = 0;
   final _pending = ListQueue<_LogLine>();
   final _recent = ListQueue<Uint8List>();
   int _recentBytes = 0;
@@ -392,6 +394,14 @@ class AppLog {
       return;
     }
     if (_level != AppLogLevel.debug) return;
+    // Sample at most 20 methods per second before encoding or buffering them.
+    // Startup loops must leave room for network, API and player diagnostics.
+    if (_traceWindow.elapsedMilliseconds >= 1000) {
+      _traceWindow.reset();
+      _traceCount = 0;
+    }
+    if (_traceCount >= 20) return;
+    _traceCount++;
     write(AppLogLevel.debug, 'method', method);
   }
 
@@ -484,8 +494,13 @@ class AppLog {
     return bytes.takeBytes();
   }
 
+  DateTime? _retryFlushAt;
+  int _flushFailures = 0;
+
   void _scheduleFlush() {
     if (_automaticFlushQueued || !_initialized || _closed) return;
+    final retryAt = _retryFlushAt;
+    if (retryAt != null && DateTime.now().isBefore(retryAt)) return;
     _automaticFlushQueued = true;
     scheduleMicrotask(() async {
       _urgentFlush = false;
@@ -655,6 +670,8 @@ class AppLog {
       _committedLength = length;
       batchCommitted = true;
       _persistenceError = null;
+      _retryFlushAt = null;
+      _flushFailures = 0;
       _notify();
     } catch (error) {
       if (!batchCommitted) {
@@ -671,6 +688,8 @@ class AppLog {
           _pendingBytes += line.bytes.length;
         }
       }
+      if (_flushFailures < 6) _flushFailures++;
+      _retryFlushAt = DateTime.now().add(Duration(seconds: 1 << _flushFailures));
       _fail(error);
     } finally {
       try {

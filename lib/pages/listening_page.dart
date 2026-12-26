@@ -44,10 +44,6 @@ void _recordListeningError(
         'account_changed',
         'account_mismatch',
         'missing_account',
-        'confirmation_required',
-        'confirmation_changed',
-        'insufficient_quota',
-        'usage_uncertain',
         'rate_limited',
         'queue_full',
         'catalogue_limit',
@@ -243,8 +239,8 @@ class _ListeningPageState extends State<ListeningPage>
   final _search = TextEditingController();
   late final TabController _tabs;
   int _selectedTab = 0;
-  Timer? _favoriteSearchTimer;
-  bool _favoriteSearchPaused = false;
+  bool _visible = false;
+  final _loaded = [false, false, false, false];
   final _busy = [false, false, false, false];
   final List<String?> _errors = [null, null, null, null];
   final _requests = [0, 0, 0, 0];
@@ -581,7 +577,16 @@ class _ListeningPageState extends State<ListeningPage>
     _libraryRevision = _runtime.libraryRevision;
     _accountAvailable = _signedIn;
     _runtime.addListener(_runtimeChanged);
-    _refresh();
+  }
+
+  @override
+  void didChangeDependencies() {
+    AppLog.instance.trace(
+      'lib/pages/listening_page.dart::_ListeningPageState.didChangeDependencies',
+    );
+    super.didChangeDependencies();
+    _visible = TickerMode.valuesOf(context).enabled;
+    unawaited(_loadVisibleSections());
   }
 
   @override
@@ -623,8 +628,6 @@ class _ListeningPageState extends State<ListeningPage>
       "lib/pages/listening_page.dart::_ListeningPageState._resetAccount",
     );
 
-    _favoriteSearchTimer?.cancel();
-    _favoriteSearchPaused = false;
     _syncSources();
     _accountKey = _currentKey;
     _libraryRevision = _runtime.libraryRevision;
@@ -638,6 +641,7 @@ class _ListeningPageState extends State<ListeningPage>
       for (var i = 0; i < _busy.length; i++) {
         _busy[i] = false;
         _errors[i] = null;
+        _loaded[i] = false;
         ++_requests[i];
         _cancelled[i]?.complete();
         _cancelled[i] = null;
@@ -651,10 +655,10 @@ class _ListeningPageState extends State<ListeningPage>
       "lib/pages/listening_page.dart::_ListeningPageState._refreshLibrary",
     );
 
-    if (!_signedIn) return;
-    unawaited(_loadUpdates(reset: true));
-    unawaited(_loadSubscriptions(reset: true));
-    unawaited(_loadFavorites(reset: true));
+    for (final section in const [0, 1, 3]) {
+      _loaded[section] = false;
+    }
+    unawaited(_loadVisibleSections());
   }
 
   void _refresh() {
@@ -662,8 +666,24 @@ class _ListeningPageState extends State<ListeningPage>
       "lib/pages/listening_page.dart::_ListeningPageState._refresh",
     );
 
-    _refreshLibrary();
-    unawaited(_loadHistory());
+    _loaded.fillRange(0, _loaded.length, false);
+    unawaited(_loadVisibleSections());
+  }
+
+  Future<void> _loadVisibleSections() async {
+    AppLog.instance.trace(
+      'lib/pages/listening_page.dart::_ListeningPageState._loadVisibleSections',
+    );
+    if (!mounted || !_visible || !_signedIn) return;
+    final section = _tabs.index;
+    if (section >= _loaded.length || _busy[section]) return;
+    if (!_loaded[section]) await _loadSection(section, reset: true);
+    // The updates tab also displays the subscription strip. Load it after the
+    // visible feed rather than starting another account batch in parallel.
+    if (!mounted || !_visible || _tabs.index != 0 || _busy[0] || _busy[1]) {
+      return;
+    }
+    if (!_loaded[1]) await _loadSubscriptions(reset: true);
   }
 
   bool _valid(int section, int request, int epoch, String key) {
@@ -715,6 +735,7 @@ class _ListeningPageState extends State<ListeningPage>
     );
 
     if (!_signedIn || (!reset && _busy[section])) return;
+    _loaded[section] = true;
     final epoch = _accountEpoch,
         request = ++_requests[section],
         key = _currentKey;
@@ -904,7 +925,7 @@ class _ListeningPageState extends State<ListeningPage>
           ];
           _errors[section] = errors.isEmpty ? null : errors.join('\n');
         });
-        if (section == 3) _scheduleFavoriteSearch();
+        unawaited(_loadVisibleSections());
       }
     }
   }
@@ -922,7 +943,7 @@ class _ListeningPageState extends State<ListeningPage>
         _selectedTab = _tabs.index;
       });
     }
-    _scheduleFavoriteSearch();
+    unawaited(_loadVisibleSections());
   }
 
   void _searchChanged() {
@@ -934,41 +955,10 @@ class _ListeningPageState extends State<ListeningPage>
       AppLog.instance.trace(
         "lib/pages/listening_page.dart::_ListeningPageState._searchChanged.closure#1",
       );
-      _favoriteSearchPaused = false;
-    });
-    _scheduleFavoriteSearch();
-  }
-
-  void _scheduleFavoriteSearch() {
-    AppLog.instance.trace(
-      "lib/pages/listening_page.dart::_ListeningPageState._scheduleFavoriteSearch",
-    );
-
-    _favoriteSearchTimer?.cancel();
-    if (!mounted ||
-        !_signedIn ||
-        _tabs.index != 3 ||
-        _query.isEmpty ||
-        _favoriteSearchPaused ||
-        _busy[3] ||
-        !_moreFavorites ||
-        _errors[3] != null)
-      return;
-    _favoriteSearchTimer = Timer(const Duration(milliseconds: 300), () {
-      AppLog.instance.trace(
-        "lib/pages/listening_page.dart::_ListeningPageState._scheduleFavoriteSearch.closure#1",
-      );
-
-      if (mounted &&
-          _tabs.index == 3 &&
-          _query.isNotEmpty &&
-          !_favoriteSearchPaused) {
-        unawaited(_loadFavorites());
-      }
     });
   }
 
-  Widget _favoriteSearchStatus(int matches) {
+  Widget _favoriteSearchStatus(int matches, int total) {
     AppLog.instance.trace(
       "lib/pages/listening_page.dart::_ListeningPageState._favoriteSearchStatus",
     );
@@ -983,39 +973,24 @@ class _ListeningPageState extends State<ListeningPage>
         children: [
           Text(
             complete
-                ? '已搜索全部 ${_favorites.length} 条收藏，匹配 $matches 条'
-                : '${_favoriteSearchPaused || _errors[3] != null ? '搜索已暂停' : '正在搜索'}：已检索 ${_favorites.length} 条收藏，匹配 $matches 条，尚未检索完整列表',
+                ? '已搜索全部 $total 条收藏，匹配 $matches 条'
+                : '已检索 $total 条收藏，匹配 $matches 条，尚未检索完整列表',
           ),
           if (!complete)
             TextButton(
-              onPressed: () {
-                AppLog.instance.trace(
-                  "lib/pages/listening_page.dart::_ListeningPageState._favoriteSearchStatus.closure#1",
-                );
-
-                final failed = _errors[3] != null;
-                setState(() {
-                  AppLog.instance.trace(
-                    "lib/pages/listening_page.dart::_ListeningPageState._favoriteSearchStatus.closure#1.closure#1",
-                  );
-
-                  _favoriteSearchPaused =
-                      !_favoriteSearchPaused && _errors[3] == null;
-                  if (!_favoriteSearchPaused) _errors[3] = null;
-                });
-                if (!_favoriteSearchPaused && failed && !_busy[3]) {
-                  unawaited(
-                    _loadFavorites(
-                      reset: !_moreFavorites || _favoritePage == 0,
-                    ),
-                  );
-                } else {
-                  _scheduleFavoriteSearch();
-                }
-              },
-              child: Text(
-                _favoriteSearchPaused || _errors[3] != null ? '继续搜索' : '暂停搜索',
-              ),
+              onPressed: _busy[3]
+                  ? null
+                  : () {
+                      AppLog.instance.trace(
+                        'lib/pages/listening_page.dart::_ListeningPageState._favoriteSearchStatus.closure#1',
+                      );
+                      unawaited(
+                        _loadFavorites(
+                          reset: !_moreFavorites || _favoritePage == 0,
+                        ),
+                      );
+                    },
+              child: const Text('继续搜索'),
             ),
         ],
       ),
@@ -1507,36 +1482,42 @@ class _ListeningPageState extends State<ListeningPage>
               play?.call();
               break;
             case 'queue':
-              _act(() {
-                AppLog.instance.trace(
-                  "lib/pages/listening_page.dart::_ListeningPageState._trackTile.closure#2.closure#1",
-                );
-                return _runtime.player.addToQueue(
-                  track,
-                  accountIdentity: accountIdentity,
-                );
-              });
+              unawaited(
+                _act(() {
+                  AppLog.instance.trace(
+                    "lib/pages/listening_page.dart::_ListeningPageState._trackTile.closure#2.closure#1",
+                  );
+                  return _runtime.player.addToQueue(
+                    track,
+                    accountIdentity: accountIdentity,
+                  );
+                }),
+              );
               break;
             case 'next':
-              _act(() {
-                AppLog.instance.trace(
-                  "lib/pages/listening_page.dart::_ListeningPageState._trackTile.closure#2.closure#2",
-                );
-                return _runtime.player.playNext(
-                  track,
-                  accountIdentity: accountIdentity,
-                );
-              });
+              unawaited(
+                _act(() {
+                  AppLog.instance.trace(
+                    "lib/pages/listening_page.dart::_ListeningPageState._trackTile.closure#2.closure#2",
+                  );
+                  return _runtime.player.playNext(
+                    track,
+                    accountIdentity: accountIdentity,
+                  );
+                }),
+              );
               break;
             case 'download':
-              _act(() {
-                AppLog.instance.trace(
-                  "lib/pages/listening_page.dart::_ListeningPageState._trackTile.closure#2.closure#3",
-                );
-                return requestDownloads(context, _runtime, [
-                  track,
-                ], accountIdentity: accountIdentity);
-              });
+              unawaited(
+                _act(() {
+                  AppLog.instance.trace(
+                    "lib/pages/listening_page.dart::_ListeningPageState._trackTile.closure#2.closure#3",
+                  );
+                  return requestDownloads(context, _runtime, [
+                    track,
+                  ], accountIdentity: accountIdentity);
+                }),
+              );
               break;
             case 'album':
               _openAlbum(track.albumId, accountIdentity: accountIdentity);
@@ -1633,7 +1614,7 @@ class _ListeningPageState extends State<ListeningPage>
     );
   }
 
-  Widget _subscriptionStrip() {
+  Widget _subscriptionStrip(List<SubscriptionItem> subscriptions) {
     AppLog.instance.trace(
       "lib/pages/listening_page.dart::_ListeningPageState._subscriptionStrip",
     );
@@ -1653,7 +1634,7 @@ class _ListeningPageState extends State<ListeningPage>
           horizontal: compact ? 8 : 12,
           vertical: compact ? 0 : 4,
         ),
-        itemCount: _subscriptions.length,
+        itemCount: subscriptions.length,
         separatorBuilder: (_, _) {
           AppLog.instance.trace(
             "lib/pages/listening_page.dart::_ListeningPageState._subscriptionStrip.closure#1",
@@ -1665,7 +1646,7 @@ class _ListeningPageState extends State<ListeningPage>
             "lib/pages/listening_page.dart::_ListeningPageState._subscriptionStrip.closure#2",
           );
 
-          final item = _subscriptions[index];
+          final item = subscriptions[index];
           final identity = _owners(1, item.album.id).first.identity;
           return SizedBox(
             width: 72,
@@ -1698,6 +1679,7 @@ class _ListeningPageState extends State<ListeningPage>
       "lib/pages/listening_page.dart::_ListeningPageState._updatesTab",
     );
 
+    final subscriptions = _subscriptions;
     final visible = _updates.where((row) {
       AppLog.instance.trace(
         "lib/pages/listening_page.dart::_ListeningPageState._updatesTab.closure#1",
@@ -1730,45 +1712,47 @@ class _ListeningPageState extends State<ListeningPage>
               "lib/pages/listening_page.dart::_ListeningPageState._updatesTab.closure#3.closure#1",
             );
 
-            _act(() {
-              AppLog.instance.trace(
-                "lib/pages/listening_page.dart::_ListeningPageState._updatesTab.closure#3.closure#1.closure#1",
-              );
+            unawaited(
+              _act(() {
+                AppLog.instance.trace(
+                  "lib/pages/listening_page.dart::_ListeningPageState._updatesTab.closure#3.closure#1.closure#1",
+                );
 
-              return _runtime.player.playUpdates(
-                visible.map((item) {
-                  AppLog.instance.trace(
-                    "lib/pages/listening_page.dart::_ListeningPageState._updatesTab.closure#3.closure#1.closure#1.closure#1",
-                  );
+                return _runtime.player.playUpdates(
+                  visible.map((item) {
+                    AppLog.instance.trace(
+                      "lib/pages/listening_page.dart::_ListeningPageState._updatesTab.closure#3.closure#1.closure#1.closure#1",
+                    );
 
-                  return item.track;
-                }).toList(),
-                row.track.id,
-                accountIdentities: {
-                  for (final item in visible)
-                    item.track.id: _owners(0, item.track.id).first.identity,
-                },
-              );
-            });
+                    return item.track;
+                  }).toList(),
+                  row.track.id,
+                  accountIdentities: {
+                    for (final item in visible)
+                      item.track.id: _owners(0, item.track.id).first.identity,
+                  },
+                );
+              }),
+            );
           },
         );
       },
       headers: [
-        if (_subscriptions.isNotEmpty) _subscriptionStrip(),
+        if (subscriptions.isNotEmpty) _subscriptionStrip(subscriptions),
         _sectionState(0, () {
           AppLog.instance.trace(
             "lib/pages/listening_page.dart::_ListeningPageState._updatesTab.closure#4",
           );
 
-          _loadUpdates(reset: true);
+          unawaited(_loadUpdates(reset: true));
         }),
-        if (_subscriptions.isEmpty)
+        if (subscriptions.isEmpty)
           _sectionState(1, () {
             AppLog.instance.trace(
               "lib/pages/listening_page.dart::_ListeningPageState._updatesTab.closure#5",
             );
 
-            _loadSubscriptions(reset: true);
+            unawaited(_loadSubscriptions(reset: true));
           }),
       ],
       emptyMessage: _signedIn ? '暂无更新' : '登录后查看订阅更新',
@@ -1921,7 +1905,7 @@ class _ListeningPageState extends State<ListeningPage>
             "lib/pages/listening_page.dart::_ListeningPageState._subscriptionsTab.closure#4",
           );
 
-          _loadSubscriptions(reset: true);
+          unawaited(_loadSubscriptions(reset: true));
         }),
       ],
       emptyMessage: _signedIn ? '暂无订阅' : '登录后查看订阅',
@@ -1960,30 +1944,32 @@ class _ListeningPageState extends State<ListeningPage>
               "lib/pages/listening_page.dart::_ListeningPageState._historyTab.closure#2.closure#1",
             );
 
-            _act(() {
-              AppLog.instance.trace(
-                "lib/pages/listening_page.dart::_ListeningPageState._historyTab.closure#2.closure#1.closure#1",
-              );
+            unawaited(
+              _act(() {
+                AppLog.instance.trace(
+                  "lib/pages/listening_page.dart::_ListeningPageState._historyTab.closure#2.closure#1.closure#1",
+                );
 
-              final historyProgress = (
-                position: row.position,
-                updatedAt: row.updatedAt,
-                fromCloud: true,
-              );
-              return row.track.albumId.isEmpty
-                  ? _runtime.player.playTrack(
-                      row.track,
-                      historyProgress: historyProgress,
-                      accountIdentity: row.identity,
-                    )
-                  : _runtime.player.playAlbum(
-                      row.track.albumId,
-                      row.track.id,
-                      track: row.track,
-                      historyProgress: historyProgress,
-                      accountIdentity: row.identity,
-                    );
-            });
+                final historyProgress = (
+                  position: row.position,
+                  updatedAt: row.updatedAt,
+                  fromCloud: true,
+                );
+                return row.track.albumId.isEmpty
+                    ? _runtime.player.playTrack(
+                        row.track,
+                        historyProgress: historyProgress,
+                        accountIdentity: row.identity,
+                      )
+                    : _runtime.player.playAlbum(
+                        row.track.albumId,
+                        row.track.id,
+                        track: row.track,
+                        historyProgress: historyProgress,
+                        accountIdentity: row.identity,
+                      );
+              }),
+            );
           },
         );
       },
@@ -2001,7 +1987,8 @@ class _ListeningPageState extends State<ListeningPage>
       "lib/pages/listening_page.dart::_ListeningPageState._favoritesTab",
     );
 
-    final items = _favorites.where(_matches).toList();
+    final favorites = _favorites;
+    final items = favorites.where(_matches).toList();
     return AppScrollbar(
       child: ListView.builder(
         itemCount: items.length + 2 + (_moreFavorites ? 1 : 0),
@@ -2018,10 +2005,10 @@ class _ListeningPageState extends State<ListeningPage>
                     "lib/pages/listening_page.dart::_ListeningPageState._favoritesTab.closure#1.closure#1",
                   );
 
-                  _loadFavorites(reset: true);
+                  unawaited(_loadFavorites(reset: true));
                 }),
                 if (_signedIn && _query.isNotEmpty)
-                  _favoriteSearchStatus(items.length),
+                  _favoriteSearchStatus(items.length, favorites.length),
               ],
             );
           if (index == 1)
@@ -2052,23 +2039,25 @@ class _ListeningPageState extends State<ListeningPage>
                 "lib/pages/listening_page.dart::_ListeningPageState._favoritesTab.closure#1.closure#2",
               );
 
-              _act(() {
-                AppLog.instance.trace(
-                  "lib/pages/listening_page.dart::_ListeningPageState._favoritesTab.closure#1.closure#2.closure#1",
-                );
+              unawaited(
+                _act(() {
+                  AppLog.instance.trace(
+                    "lib/pages/listening_page.dart::_ListeningPageState._favoritesTab.closure#1.closure#2.closure#1",
+                  );
 
-                return track.albumId.isEmpty
-                    ? _runtime.player.playTrack(
-                        track,
-                        accountIdentity: identity,
-                      )
-                    : _runtime.player.playAlbum(
-                        track.albumId,
-                        track.id,
-                        track: track,
-                        accountIdentity: identity,
-                      );
-              });
+                  return track.albumId.isEmpty
+                      ? _runtime.player.playTrack(
+                          track,
+                          accountIdentity: identity,
+                        )
+                      : _runtime.player.playAlbum(
+                          track.albumId,
+                          track.id,
+                          track: track,
+                          accountIdentity: identity,
+                        );
+                }),
+              );
             },
             removeLabel: '取消收藏',
             remove: () {
@@ -2076,7 +2065,7 @@ class _ListeningPageState extends State<ListeningPage>
                 "lib/pages/listening_page.dart::_ListeningPageState._favoritesTab.closure#1.closure#3",
               );
 
-              _removeFavorite(track, owners);
+              unawaited(_removeFavorite(track, owners));
             },
           );
         },
@@ -2112,7 +2101,8 @@ class _ListeningPageState extends State<ListeningPage>
     for (final entry in libraries.entries) {
       if (entry.key is! String || entry.value is! Map) continue;
       final identity = entry.key as String;
-      final bookmarks = (entry.value as Map)['bookmarks'] as List? ?? const [];
+      final bookmarks = (entry.value as Map)['bookmarks'];
+      if (bookmarks is! List) continue;
       for (var i = 0; i < bookmarks.length; i++) {
         final record = bookmarks[i];
         if (record is! Map || record['track'] is! Map) continue;
@@ -2131,6 +2121,8 @@ class _ListeningPageState extends State<ListeningPage>
         } on XmlyException {
           continue;
         } on FormatException {
+          continue;
+        } on TypeError {
           continue;
         }
       }
@@ -2175,30 +2167,32 @@ class _ListeningPageState extends State<ListeningPage>
               "lib/pages/listening_page.dart::_ListeningPageState._bookmarksTab.closure#3.closure#1",
             );
 
-            _editBookmarkNote(index, record, epoch, key, identity);
+            unawaited(_editBookmarkNote(index, record, epoch, key, identity));
           },
           play: () {
             AppLog.instance.trace(
               "lib/pages/listening_page.dart::_ListeningPageState._bookmarksTab.closure#3.closure#2",
             );
-            _act(() {
-              AppLog.instance.trace(
-                "lib/pages/listening_page.dart::_ListeningPageState._bookmarksTab.closure#3.closure#2.closure#1",
-              );
-              return _runtime.player.playTrack(
-                track,
-                resumePosition: position,
-                manualPosition: true,
-                accountIdentity: identity,
-              );
-            });
+            unawaited(
+              _act(() {
+                AppLog.instance.trace(
+                  "lib/pages/listening_page.dart::_ListeningPageState._bookmarksTab.closure#3.closure#2.closure#1",
+                );
+                return _runtime.player.playTrack(
+                  track,
+                  resumePosition: position,
+                  manualPosition: true,
+                  accountIdentity: identity,
+                );
+              }),
+            );
           },
           removeLabel: '删除书签',
           remove: () {
             AppLog.instance.trace(
               "lib/pages/listening_page.dart::_ListeningPageState._bookmarksTab.closure#3.closure#3",
             );
-            _removeBookmark(index, record, epoch, key, identity);
+            unawaited(_removeBookmark(index, record, epoch, key, identity));
           },
         );
       },
@@ -2313,8 +2307,8 @@ class _ListeningPageState extends State<ListeningPage>
                       AppLog.instance.trace(
                         "lib/pages/listening_page.dart::_ListeningPageState._libraryHeader.closure#1.closure#3",
                       );
+                      _loaded[2] = false;
                       _runtime.libraryChanged();
-                      unawaited(_loadHistory());
                     },
             ),
           ],
@@ -2398,11 +2392,21 @@ class _ListeningPageState extends State<ListeningPage>
           body: TabBarView(
             controller: _tabs,
             children: [
-              _updatesTab(),
-              _subscriptionsTab(),
-              _historyTab(),
-              _favoritesTab(),
-              _bookmarksTab(),
+              for (var index = 0; index < _tabs.length; index++)
+                Builder(
+                  builder: (_) {
+                    AppLog.instance.trace(
+                      'lib/pages/listening_page.dart::_ListeningPageState.build.closure#2',
+                    );
+                    return switch (index) {
+                      0 => _updatesTab(),
+                      1 => _subscriptionsTab(),
+                      2 => _historyTab(),
+                      3 => _favoritesTab(),
+                      _ => _bookmarksTab(),
+                    };
+                  },
+                ),
             ],
           ),
         ),
@@ -2417,7 +2421,6 @@ class _ListeningPageState extends State<ListeningPage>
     );
 
     ++_accountEpoch;
-    _favoriteSearchTimer?.cancel();
     for (final cancelled in _cancelled) {
       cancelled?.complete();
     }

@@ -95,7 +95,9 @@ class WindowsAudioServicePlatform extends AudioServicePlatform {
 
     _channelEvent('MethodChannel call', method, arguments: arguments);
     try {
-      await _channel.invokeMethod<void>(method, arguments);
+      await _channel
+          .invokeMethod<void>(method, arguments)
+          .timeout(const Duration(seconds: 10));
       _channelEvent('MethodChannel result', method, result: null);
     } catch (error, stack) {
       _channelFailure(method, arguments, error, stack);
@@ -311,12 +313,15 @@ class WindowsAudioServicePlatform extends AudioServicePlatform {
       "lib/services/windows_audio_service.dart::WindowsAudioServicePlatform.dispose",
     );
 
-    await _invoke('dispose');
-    _channel.setMethodCallHandler(null);
-    _callbacks = null;
-    _state = null;
-    _mediaItem = null;
-    _queue = const [];
+    try {
+      await _invoke('dispose');
+    } finally {
+      _channel.setMethodCallHandler(null);
+      _callbacks = null;
+      _state = null;
+      _mediaItem = null;
+      _queue = const [];
+    }
   }
 
   // These are Android-only settings/browser notifications, not SMTC features.

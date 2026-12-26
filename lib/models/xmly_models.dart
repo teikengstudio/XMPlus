@@ -107,6 +107,7 @@ Map<String, dynamic> _publicRaw(Map<String, dynamic> raw) {
     'sequence',
     'index',
     'officialPosition',
+    'direction',
     'isPaid',
     'is_paid',
     'isAuthorized',
@@ -359,7 +360,7 @@ class Album {
     return Album(
       id: _text(value['id']),
       title: _text(value['title']),
-      artist: _anchorNickname(xmlyMap(value['raw'])),
+      artist: _text(value['artist'] ?? _anchorNickname(xmlyMap(value['raw']))),
       intro: _text(value['intro']),
       coverUrl: _cover(value),
       total: _count(value['total']),
@@ -476,7 +477,7 @@ class Track {
     return Track(
       id: _text(value['id']),
       title: _text(value['title']),
-      artist: _anchorNickname(xmlyMap(value['raw'])),
+      artist: _text(value['artist'] ?? _anchorNickname(xmlyMap(value['raw']))),
       album: _text(value['album']),
       albumId: _text(value['album_id']),
       duration: value['duration'] is num
@@ -598,54 +599,62 @@ class PlaybackQueue {
       "lib/models/xmly_models.dart::PlaybackQueue.factory:fromJson",
     );
 
-    if (value is! Map) throw const FormatException('播放队列损坏');
-    if (value.isEmpty) return PlaybackQueue._empty();
-    // Older restore code added only these markers to an otherwise empty queue.
-    if (value.length == 3 &&
-        value['playing'] == false &&
-        value['autoStart'] == false &&
-        value['state'] == 'paused') {
-      return PlaybackQueue._empty(needsRepair: true);
-    }
-    final tracks = value['tracks'], cursor = value['cursor'];
-    final album = value['sourceAlbumId'], source = value['source'];
-    if (tracks is! List ||
-        tracks.length > xmlyMaxQueueTracks ||
-        cursor is! int ||
-        album is! String) {
+    try {
+      if (value is! Map) throw const FormatException('播放队列损坏');
+      if (value.isEmpty) return PlaybackQueue._empty();
+      // Older restore code added only these markers to an otherwise empty queue.
+      if (value.length == 3 &&
+          value['playing'] == false &&
+          value['autoStart'] == false &&
+          value['state'] == 'paused') {
+        return PlaybackQueue._empty(needsRepair: true);
+      }
+      final tracks = value['tracks'], cursor = value['cursor'];
+      final album = value['sourceAlbumId'], source = value['source'];
+      if (tracks is! List ||
+          tracks.length > xmlyMaxQueueTracks ||
+          cursor is! int ||
+          album is! String) {
+        throw const FormatException('播放队列损坏');
+      }
+      if (source != null && source is! String) {
+        throw const FormatException('播放队列来源损坏');
+      }
+      final page = value['albumPage'], total = value['albumTotal'];
+      if ((value.containsKey('albumPage') || value.containsKey('albumTotal')) &&
+          (page is! int || total is! int)) {
+        throw const FormatException('播放队列分页损坏');
+      }
+      final size = value.containsKey('albumPageSize')
+          ? value['albumPageSize']
+          : (page == null ? null : 50);
+      if (value.containsKey('albumPageSize') && size is! int) {
+        throw const FormatException('播放队列分页损坏');
+      }
+      final restored = <Track>[];
+      for (final item in tracks) {
+        if (item is! Map) throw const FormatException('播放队列损坏');
+        restored.add(Track.fromJson(Map<String, dynamic>.from(item)));
+      }
+      return PlaybackQueue(
+        tracks: restored,
+        cursor: cursor,
+        sourceAlbumId: album,
+        source: source as String?,
+        albumPage: page as int?,
+        albumTotal: total as int?,
+        albumPageSize: size as int?,
+        accountIdentities: value['accountIdentities'] == null
+            ? const {}
+            : Map<String, String>.from(value['accountIdentities'] as Map),
+      );
+    } on XmlyException {
+      throw const FormatException('播放队列损坏');
+    } on TypeError {
+      throw const FormatException('播放队列损坏');
+    } on ArgumentError {
       throw const FormatException('播放队列损坏');
     }
-    if (source != null && source is! String) {
-      throw const FormatException('播放队列来源损坏');
-    }
-    final page = value['albumPage'], total = value['albumTotal'];
-    if ((value.containsKey('albumPage') || value.containsKey('albumTotal')) &&
-        (page is! int || total is! int)) {
-      throw const FormatException('播放队列分页损坏');
-    }
-    final size = value.containsKey('albumPageSize')
-        ? value['albumPageSize']
-        : (page == null ? null : 50);
-    if (value.containsKey('albumPageSize') && size is! int) {
-      throw const FormatException('播放队列分页损坏');
-    }
-    final restored = <Track>[];
-    for (final item in tracks) {
-      if (item is! Map) throw const FormatException('播放队列损坏');
-      restored.add(Track.fromJson(Map<String, dynamic>.from(item)));
-    }
-    return PlaybackQueue(
-      tracks: restored,
-      cursor: cursor,
-      sourceAlbumId: album,
-      source: source as String?,
-      albumPage: page as int?,
-      albumTotal: total as int?,
-      albumPageSize: size as int?,
-      accountIdentities: value['accountIdentities'] == null
-          ? const {}
-          : Map<String, String>.from(value['accountIdentities'] as Map),
-    );
   }
 
   Map<String, dynamic> toJson() {

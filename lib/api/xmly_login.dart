@@ -35,6 +35,7 @@ class _Pending {
   final String id, encryptedMobile, deviceId;
   final Duration expires;
   int attempts = 0;
+  String? smsKey;
 }
 
 /// One memory-only SMS challenge. Returned credentials still require Lite
@@ -273,7 +274,6 @@ class XmlyLogin {
         var retryable = false;
         String? retryHeader;
         try {
-          beforeAttempt?.call();
           diagnostic.started();
           beforeAttempt?.call();
           final response = await _dio.request<ResponseBody>(
@@ -301,9 +301,7 @@ class XmlyLogin {
           diagnostic.status = response.statusCode;
           diagnostic.responseHeaders = Map.of(response.headers.map);
           retryHeader = response.headers.value('retry-after');
-          retryable =
-              response.statusCode == 429 ||
-              (method == 'GET' && retryableStatus(response.statusCode));
+          retryable = method == 'GET' && retryableStatus(response.statusCode);
           final body = response.data;
           if (body == null) throw const FormatException();
           final size = int.tryParse(
@@ -394,15 +392,16 @@ class XmlyLogin {
                         error.upstreamCode! >= 500 &&
                         error.upstreamCode! <= 599)),
           );
-          // A rejected 429 is safe to replay. An unknown POST outcome is not:
-          // it may already have sent an SMS or consumed the captcha/code/key.
+          // Only nonce reads can be retried. A rejected login POST may still
+          // have consumed its nonce, captcha, verification code or SMS key.
           retryable =
-              ((retryable || diagnostic.status == 429) &&
-                  failure.code == 'http_error') ||
-              (failure is XmlyLoginError &&
-                  failure.definitive &&
-                  failure.upstreamCode == 429) ||
-              (method == 'GET' && transportFailure);
+              method == 'GET' &&
+              (((retryable || diagnostic.status == 429) &&
+                      failure.code == 'http_error') ||
+                  (failure is XmlyLoginError &&
+                      failure.definitive &&
+                      failure.upstreamCode == 429) ||
+                  transportFailure);
           if (!retryable || attempt == 4) {
             AppLog.instance.linkError(failure, error);
             throw failure;
@@ -472,6 +471,16 @@ class XmlyLogin {
     );
   }
 
+  bool isChallengeActive(String challengeId) {
+    AppLog.instance.trace(
+      'lib/api/xmly_login.dart::XmlyLogin.isChallengeActive',
+    );
+    final pending = _pending;
+    return pending != null &&
+        _sameChallenge(pending.id, challengeId) &&
+        _monotonic() < pending.expires;
+  }
+
   void _active(_Pending pending) {
     AppLog.instance.trace("lib/api/xmly_login.dart::XmlyLogin._active");
 
@@ -524,9 +533,8 @@ class XmlyLogin {
 
   Future<Map<String, dynamic>> sendSms(
     String mobile,
-    Map<String, dynamic> geetest, {
-    String deviceId = '',
-  }) {
+    Map<String, dynamic> geetest,
+  ) {
     AppLog.instance.trace("lib/api/xmly_login.dart::XmlyLogin.sendSms");
 
     if (!RegExp(r'^\+?[0-9]{6,18}$').hasMatch(mobile)) {
@@ -543,22 +551,13 @@ class XmlyLogin {
         (geetest['captcha_id'] as String).toLowerCase() != captchaId) {
       throw XmlyLoginError('invalid_captcha', '安全验证字段无效');
     }
-    if (deviceId.length > 128 ||
-        deviceId.codeUnits.any((c) {
-          AppLog.instance.trace(
-            "lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#2",
-          );
-          return c <= 32 || c >= 127 || ';&,"\\'.codeUnits.contains(c);
-        })) {
-      throw XmlyLoginError('invalid_device', '登录设备标识无效');
-    }
     final captcha = {for (final key in _fields) key: geetest[key] as String};
     final lot = sha256.convert(utf8.encode(captcha['lot_number']!)).toString();
     final phone = _phoneKey(mobile);
     final generation = _generation;
     return _lock.synchronized(() async {
       AppLog.instance.trace(
-        "lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#3",
+        'lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#2',
       );
 
       if (generation != _generation) {
@@ -578,15 +577,14 @@ class XmlyLogin {
         );
       }
       _prune(now);
-      final device = deviceId.isEmpty ? _deviceId : deviceId;
       final encrypted = _encryptMobile(mobile);
-      final nonce = await _nonce(device);
+      final nonce = await _nonce(_deviceId);
       if (generation != _generation) {
         throw XmlyLoginError('challenge_invalid', '短信验证已取消');
       }
       await _post<void>(
         'mobile/sms/v3/send',
-        device,
+        _deviceId,
         {
           'mobile': encrypted,
           'sendType': '1',
@@ -597,15 +595,15 @@ class XmlyLogin {
         'sms_send',
         (_) {
           AppLog.instance.trace(
-            "lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#3.closure#1",
+            'lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#2.closure#1',
           );
         },
         beforeAttempt: () {
           AppLog.instance.trace(
-            "lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#3.closure#2",
+            'lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#2.closure#2',
           );
-          // Preparation cannot send an SMS or consume the captcha.
-          // Each actual POST, including a 429 retry, starts a fresh cooldown.
+          // Preparation cannot send an SMS or consume the captcha. Invalidate
+          // the previous challenge only when its replacement POST starts.
           final sentAt = _monotonic();
           _usedLots[lot] = sentAt;
           _lastSms[phone] = sentAt;
@@ -619,7 +617,7 @@ class XmlyLogin {
       final id = base64UrlEncode(
         List<int>.generate(32, (_) {
           AppLog.instance.trace(
-            "lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#3.closure#3",
+            'lib/api/xmly_login.dart::XmlyLogin.sendSms.closure#2.closure#3',
           );
           return random.nextInt(256);
         }),
@@ -627,7 +625,7 @@ class XmlyLogin {
       _pending = _Pending(
         id,
         encrypted,
-        device,
+        _deviceId,
         _monotonic() + const Duration(seconds: 600),
       );
       return {
@@ -657,45 +655,58 @@ class XmlyLogin {
         throw XmlyLoginError('challenge_invalid', '短信验证不存在或已完成');
       }
       _active(pending);
+      var verificationStarted = false, quickLoginStarted = false;
       try {
-        var nonce = await _nonce(pending.deviceId);
-        _active(pending);
-        pending.attempts++;
-        final key = await _post<String>(
-          'mobile/sms/v2/verify',
-          pending.deviceId,
-          {'mobile': pending.encryptedMobile, 'code': code, 'nonce': nonce},
-          'sms_verify',
-          (verified) {
-            AppLog.instance.trace(
-              "lib/api/xmly_login.dart::XmlyLogin.verifySms.closure#1.closure#1",
-            );
+        if (pending.smsKey == null) {
+          final nonce = await _nonce(pending.deviceId);
+          _active(pending);
+          pending.smsKey = await _post<String>(
+            'mobile/sms/v2/verify',
+            pending.deviceId,
+            {'mobile': pending.encryptedMobile, 'code': code, 'nonce': nonce},
+            'sms_verify',
+            (verified) {
+              AppLog.instance.trace(
+                "lib/api/xmly_login.dart::XmlyLogin.verifySms.closure#1.closure#1",
+              );
 
-            final primaryKey = verified['bizKey'];
-            final key =
-                primaryKey == null ||
-                    primaryKey == '' ||
-                    primaryKey == false ||
-                    primaryKey == 0
-                ? verified['smsKey']
-                : primaryKey;
-            if (key is! String || key.isEmpty || key.length > 8192) {
-              throw XmlyLoginError('invalid_response', '登录响应缺少有效短信密钥');
-            }
-            return key;
-          },
-        );
+              final primaryKey = verified['bizKey'];
+              final key =
+                  primaryKey == null ||
+                      primaryKey == '' ||
+                      primaryKey == false ||
+                      primaryKey == 0
+                  ? verified['smsKey']
+                  : primaryKey;
+              if (key is! String || key.isEmpty || key.length > 8192) {
+                throw XmlyLoginError('invalid_response', '登录响应缺少有效短信密钥');
+              }
+              return key;
+            },
+            beforeAttempt: () {
+              AppLog.instance.trace(
+                'lib/api/xmly_login.dart::XmlyLogin.verifySms.closure#1.closure#2',
+              );
+              verificationStarted = true;
+              pending.attempts++;
+            },
+          );
+        }
         _active(pending);
-        nonce = await _nonce(pending.deviceId);
+        final nonce = await _nonce(pending.deviceId);
         _active(pending);
         final credentials = await _post<Credentials>(
           'mobile/login/quick/v2',
           pending.deviceId,
-          {'mobile': pending.encryptedMobile, 'smsKey': key, 'nonce': nonce},
+          {
+            'mobile': pending.encryptedMobile,
+            'smsKey': pending.smsKey!,
+            'nonce': nonce,
+          },
           'quick_login',
           (login) {
             AppLog.instance.trace(
-              "lib/api/xmly_login.dart::XmlyLogin.verifySms.closure#1.closure#2",
+              'lib/api/xmly_login.dart::XmlyLogin.verifySms.closure#1.closure#3',
             );
 
             final nested = login['data'] is Map
@@ -724,13 +735,33 @@ class XmlyLogin {
               deviceId: pending.deviceId,
             );
           },
+          beforeAttempt: () {
+            AppLog.instance.trace(
+              'lib/api/xmly_login.dart::XmlyLogin.verifySms.closure#1.closure#4',
+            );
+            quickLoginStarted = true;
+          },
         );
         _active(pending);
-        _pending = null;
         return credentials;
-      } finally {
-        if (pending.attempts >= 5 && identical(_pending, pending))
+      } catch (error) {
+        // An unknown verification outcome may already have consumed the code.
+        // Only an explicit verification rejection permits another code attempt.
+        if (verificationStarted &&
+            pending.smsKey == null &&
+            !(error is XmlyLoginError &&
+                error.definitive &&
+                error.code == 'sms_verify_rejected') &&
+            identical(_pending, pending)) {
           _pending = null;
+        }
+        rethrow;
+      } finally {
+        if ((quickLoginStarted ||
+                pending.attempts >= 5 && pending.smsKey == null) &&
+            identical(_pending, pending)) {
+          _pending = null;
+        }
       }
     });
   }

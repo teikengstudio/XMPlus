@@ -608,6 +608,18 @@ class RankBlock {
           );
         }
       }
+      albums.sort((a, b) {
+        AppLog.instance.trace(
+          'lib/api/xmly_discovery.dart::RankBlock.factory:fromApi.closure#1',
+        );
+        return positions[a.id]!.compareTo(positions[b.id]!);
+      });
+      anchors.sort((a, b) {
+        AppLog.instance.trace(
+          'lib/api/xmly_discovery.dart::RankBlock.factory:fromApi.closure#2',
+        );
+        return positions[a.uid]!.compareTo(positions[b.uid]!);
+      });
     }
     return RankBlock(
       rankingId: _positive(data['rankId']),

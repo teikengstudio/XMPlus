@@ -5,3 +5,7 @@ analyzer:
     - build/**
     - android/**
     - windows/**
+linter:
+  rules:
+    - unawaited_futures
+    - discarded_futures

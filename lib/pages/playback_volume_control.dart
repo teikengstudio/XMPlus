@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -251,7 +252,7 @@ class _PlaybackVolumeControlState extends State<PlaybackVolumeControl> {
                         AppLog.instance.trace(
                           "lib/pages/playback_volume_control.dart::_PlaybackVolumeControlState.build.closure#1.closure#5",
                         );
-                        _save(value: value);
+                        unawaited(_save(value: value));
                       },
                     ),
                     Text(
@@ -277,10 +278,10 @@ class _PlaybackVolumeControlState extends State<PlaybackVolumeControl> {
                                 AppLog.instance.trace(
                                   "lib/pages/playback_volume_control.dart::_PlaybackVolumeControlState.build.closure#1.closure#6",
                                 );
-                                _save(
+                                unawaited(_save(
                                   value: _failedVolume,
                                   muted: _failedMuted,
-                                );
+                                ));
                               },
                               child: const Text('重试'),
                             ),

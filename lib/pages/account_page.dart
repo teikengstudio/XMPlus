@@ -49,9 +49,6 @@ String _accountError(Object error) {
     'network' || 'network_error' || 'http_error' => '连接失败或超时，请检查网络。短信不会自动重发。',
     'uncertain' => '请求结果未知，请先在官方 App 核对，不要重复领取。',
     'reward_rejected' => '领取未成功，请在官方 App 检查。',
-    'reward_paused' => '领取已暂停，请先在官方 App 核对，再选择恢复领取。',
-    'insufficient_quota' => '听时不足，请在官方 App 获取听时。',
-    'unsettled' || 'usage_uncertain' => '听时暂时无法确认，正在自动核对，请稍后再试。',
     'integration_required' => '暂时无法安全切换账号，原账号已保留。',
     'credential_write_failed' => '安全凭据保存失败，原账号已保留。',
     'credential_mismatch' => '请导入该账号的 Cookie，并保留原设备 ID；其他账号不能恢复此记录。',
@@ -83,7 +80,6 @@ void _recordAccountError(Object error, StackTrace stack) {
         'challenge_invalid',
         'sms_cooldown',
         'not_loaded',
-        'quota_invalid',
         'archive_invalid',
         'sms_verify_rejected',
         'sms_send_rejected',
@@ -94,10 +90,6 @@ void _recordAccountError(Object error, StackTrace stack) {
         'rate_limited',
         'uncertain',
         'reward_rejected',
-        'reward_paused',
-        'unsettled',
-        'insufficient_quota',
-        'usage_uncertain',
         'credential_mismatch',
         'credential_missing',
         'missing',
@@ -147,7 +139,7 @@ class AccountPage extends StatefulWidget {
   final AccountService accounts;
   final VoidCallback? onChanged;
   final Listenable? updates;
-  final Future<Quota> Function(String identity)? queryQuota;
+  final Future<Quota?> Function(String identity)? queryQuota;
 
   @override
   State<AccountPage> createState() {
@@ -173,13 +165,6 @@ class _AccountPageState extends State<AccountPage> {
   final _profileClients = <String, XmlyClient>{};
   final _profileRequests = <String, XmlyClient>{};
 
-  bool get _autoClaim {
-    AppLog.instance.trace(
-      "lib/pages/account_page.dart::_AccountPageState._autoClaim.get",
-    );
-    return (widget.storage.state['settings'] as Map)['autoClaim'] == true;
-  }
-
   String _accountViewKey() {
     AppLog.instance.trace(
       "lib/pages/account_page.dart::_AccountPageState._accountViewKey",
@@ -190,13 +175,14 @@ class _AccountPageState extends State<AccountPage> {
       widget.accounts.primaryAccountId,
       widget.accounts.activeClient?.identity,
       widget.accounts.accountIds,
-      _autoClaim,
       for (final identity in widget.accounts.accountIds)
         [
           identity,
-          if (records[identity] case final Map record)
-            for (final field in ['uid', 'deviceHint', 'rewardPaused', 'quota'])
-              record[field],
+          if (records[identity] case final Map record) ...[
+            record['uid'],
+            record['deviceHint'],
+            record['quota'],
+          ],
         ],
     ]);
   }
@@ -474,130 +460,29 @@ class _AccountPageState extends State<AccountPage> {
     });
   }
 
-  Future<void> _quota(String identity) {
+  Future<void> _quota(String identity) async {
     AppLog.instance.trace(
       "lib/pages/account_page.dart::_AccountPageState._quota",
     );
-    return _run(() async {
-      AppLog.instance.trace(
-        "lib/pages/account_page.dart::_AccountPageState._quota.closure#1",
-      );
-
-      final quota = await widget.accounts.runWithAccount(identity, (client) {
-        AppLog.instance.trace(
-          "lib/pages/account_page.dart::_AccountPageState._quota.closure#1.closure#1",
-        );
-        return widget.queryQuota?.call(identity) ?? client.queryQuota();
-      });
-      await _storeQuota(identity, quota);
-      _refreshProfiles(identity: identity);
-    });
+    final quota = await widget.queryQuota?.call(identity);
+    if (quota == null) return;
+    await _storeQuota(identity, quota);
+    _refreshProfiles(identity: identity);
   }
 
-  Future<void> _claim(String identity, String uid) async {
+  Future<void> _claim(String identity) async {
     AppLog.instance.trace(
       "lib/pages/account_page.dart::_AccountPageState._claim",
     );
-
-    if (!await _confirm(
-          context,
-          '领取听时',
-          '为账号 $uid 发送一次领取请求？领取结果以官方 App 为准。',
-          action: '领取一次',
-        ) ||
-        !mounted)
-      return;
-    await _run(() async {
+    final quota = await widget.accounts.runWithAccount(identity, (client) {
       AppLog.instance.trace(
         "lib/pages/account_page.dart::_AccountPageState._claim.closure#1",
       );
-
-      try {
-        final quota = await widget.accounts.runWithAccount(identity, (
-          client,
-        ) async {
-          AppLog.instance.trace(
-            "lib/pages/account_page.dart::_AccountPageState._claim.closure#1.closure#1",
-          );
-
-          final record = (widget.storage.state['accounts'] as Map)[identity];
-          if (record is Map && record['rewardPaused'] == true) {
-            throw const AccountException('reward_paused', '领取已暂停');
-          }
-          // Manual issuance is a single request, not the automatic refill loop.
-          await XmlyRewards(client).claim({});
-          return client.queryQuota();
-        });
-        await _storeQuota(identity, quota);
-      } catch (error, stack) {
-        _recordAccountError(error, stack);
-        await widget.storage.transaction((state) {
-          AppLog.instance.trace(
-            "lib/pages/account_page.dart::_AccountPageState._claim.closure#1.closure#2",
-          );
-
-          final record = (state['accounts'] as Map)[identity];
-          if (record is Map) record['rewardPaused'] = true;
-        });
-        rethrow;
-      }
+      return XmlyRewards(client).claim();
     });
-  }
-
-  Future<void> _resumeRewards(String identity, String uid) async {
-    AppLog.instance.trace(
-      "lib/pages/account_page.dart::_AccountPageState._resumeRewards",
-    );
-
-    if (!await _confirm(
-          context,
-          '恢复领取',
-          '请先在官方 App 核对账号 $uid 上一次领取的结果。确认已核对，并允许之后重新领取？',
-          action: '已核对，恢复',
-        ) ||
-        !mounted)
-      return;
-    await _run(() {
-      AppLog.instance.trace(
-        "lib/pages/account_page.dart::_AccountPageState._resumeRewards.closure#1",
-      );
-      return widget.storage.transaction((state) {
-        AppLog.instance.trace(
-          "lib/pages/account_page.dart::_AccountPageState._resumeRewards.closure#1.closure#1",
-        );
-
-        final record = (state['accounts'] as Map)[identity];
-        if (record is Map) record['rewardPaused'] = false;
-      });
-    });
-  }
-
-  Future<void> _toggleAuto(bool value) async {
-    AppLog.instance.trace(
-      "lib/pages/account_page.dart::_AccountPageState._toggleAuto",
-    );
-
-    if (value &&
-        (!await _confirm(
-              context,
-              '开启自动领取',
-              '对所有已登录账号生效：可用听时不足 2 小时时尝试领取至 4 小时。请求失败会暂停该账号的自动领取，需人工核对后恢复。',
-              action: '开启',
-            ) ||
-            !mounted))
-      return;
-    await _run(() {
-      AppLog.instance.trace(
-        "lib/pages/account_page.dart::_AccountPageState._toggleAuto.closure#1",
-      );
-      return widget.storage.transaction((state) {
-        AppLog.instance.trace(
-          "lib/pages/account_page.dart::_AccountPageState._toggleAuto.closure#1.closure#1",
-        );
-
-        (state['settings'] as Map)['autoClaim'] = value;
-      });
-    });
+    if (quota == null) return;
+    await _storeQuota(identity, quota);
+    _refreshProfiles(identity: identity);
   }
 
   Future<void> _remove(String identity, String uid) async {
@@ -608,7 +493,7 @@ class _AccountPageState extends State<AccountPage> {
     if (!await _confirm(
           context,
           '移除此账号',
-          '移除账号 $uid 的登录信息？已有扣时记录会保留。移除主账号时会优先选取剩余可用账号作为主账号。',
+          '移除账号 $uid 的登录信息？移除主账号时会优先选取剩余可用账号作为主账号。',
           action: '移除',
         ) ||
         !mounted)
@@ -642,7 +527,6 @@ class _AccountPageState extends State<AccountPage> {
       identity,
     );
     final active = widget.accounts.activeClient?.identity == identity;
-    final paused = record['rewardPaused'] == true;
     final quota = record['quota'];
     Quota? verified;
     try {
@@ -675,7 +559,10 @@ class _AccountPageState extends State<AccountPage> {
                     child: SizedBox.square(
                       dimension: 40,
                       child: avatar == null
-                          ? const AppIcon(Icons.account_circle_outlined, size: 40)
+                          ? const AppIcon(
+                              Icons.account_circle_outlined,
+                              size: 40,
+                            )
                           : Image(
                               image: LoggedNetworkImage(avatar.toString()),
                               fit: BoxFit.cover,
@@ -713,7 +600,7 @@ class _AccountPageState extends State<AccountPage> {
             AdaptiveText('设备 $hint'),
             const SizedBox(height: 8),
             if (missing) ...[
-              const Text('安全凭据缺失，可重新导入原账号或移除登录记录。已有资料、下载和扣时记录均已保留。'),
+              const Text('安全凭据缺失，可重新导入原账号或移除登录记录。已有资料和下载记录均已保留。'),
               const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
@@ -726,7 +613,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#2",
                             );
-                            _openImport(recoveryIdentity: identity);
+                            unawaited(_openImport(recoveryIdentity: identity));
                           },
                     icon: const AppIcon(Icons.key),
                     label: const Text('恢复此账号登录'),
@@ -738,7 +625,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#3",
                             );
-                            _remove(identity, uid);
+                            unawaited(_remove(identity, uid));
                           },
                     child: const Text('移除'),
                   ),
@@ -755,11 +642,6 @@ class _AccountPageState extends State<AccountPage> {
                   '核验于 ${checked.toString().split('.').first}',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
-              if (paused)
-                const Padding(
-                  padding: EdgeInsets.only(top: 8),
-                  child: Text('领取已暂停，请先在官方 App 核对上一次结果。'),
-                ),
               const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
@@ -772,7 +654,7 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#4",
                             );
-                            _openImport(recoveryIdentity: identity);
+                            unawaited(_openImport(recoveryIdentity: identity));
                           },
                     icon: const AppIcon(Icons.key),
                     label: const Text('更新登录'),
@@ -785,12 +667,14 @@ class _AccountPageState extends State<AccountPage> {
                               AppLog.instance.trace(
                                 "lib/pages/account_page.dart::_AccountPageState._account.closure#5",
                               );
-                              _run(() {
-                                AppLog.instance.trace(
-                                  "lib/pages/account_page.dart::_AccountPageState._account.closure#5.closure#1",
-                                );
-                                return widget.accounts.setPrimary(identity);
-                              });
+                              unawaited(
+                                _run(() {
+                                  AppLog.instance.trace(
+                                    "lib/pages/account_page.dart::_AccountPageState._account.closure#5.closure#1",
+                                  );
+                                  return widget.accounts.setPrimary(identity);
+                                }),
+                              );
                             },
                       child: Text(primary ? '切回主账号' : '设为主账号'),
                     ),
@@ -801,41 +685,29 @@ class _AccountPageState extends State<AccountPage> {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#6",
                             );
-                            _quota(identity);
+                            unawaited(_quota(identity));
                           },
                     child: const Text('查询听时'),
                   ),
                   OutlinedButton(
-                    onPressed: _busy || paused
+                    onPressed: _busy
                         ? null
                         : () {
                             AppLog.instance.trace(
                               "lib/pages/account_page.dart::_AccountPageState._account.closure#7",
                             );
-                            _claim(identity, uid);
+                            unawaited(_claim(identity));
                           },
                     child: const Text('领取一次'),
                   ),
-                  if (paused)
-                    OutlinedButton(
-                      onPressed: _busy
-                          ? null
-                          : () {
-                              AppLog.instance.trace(
-                                "lib/pages/account_page.dart::_AccountPageState._account.closure#8",
-                              );
-                              _resumeRewards(identity, uid);
-                            },
-                      child: const Text('核对后恢复自动领取'),
-                    ),
                   TextButton(
                     onPressed: _busy
                         ? null
                         : () {
                             AppLog.instance.trace(
-                              "lib/pages/account_page.dart::_AccountPageState._account.closure#9",
+                              "lib/pages/account_page.dart::_AccountPageState._account.closure#8",
                             );
-                            _remove(identity, uid);
+                            unawaited(_remove(identity, uid));
                           },
                     child: const Text('移除'),
                   ),
@@ -915,15 +787,6 @@ class _AccountPageState extends State<AccountPage> {
                 ),
               for (final id in ids)
                 if (records[id] is Map) _account(id, records[id] as Map),
-              const SizedBox(height: 16),
-              Card(
-                child: SwitchListTile(
-                  title: const Text('自动领取听时'),
-                  subtitle: const Text('不足 2 小时补充至 4 小时，对所有账号生效。'),
-                  value: _autoClaim,
-                  onChanged: _busy ? null : _toggleAuto,
-                ),
-              ),
             ],
           ),
         ),
@@ -949,7 +812,6 @@ class _CredentialDialogState extends State<_CredentialDialog> {
   final _cookie = TextEditingController();
   bool _primary = true, _busy = false;
   String? _error;
-  bool _switchBlocked = false;
 
   @override
   void dispose() {
@@ -979,7 +841,6 @@ class _CredentialDialogState extends State<_CredentialDialog> {
 
         _busy = true;
         _error = null;
-        _switchBlocked = false;
       });
       try {
         final candidate = Credentials.parse(_cookie.text);
@@ -997,9 +858,6 @@ class _CredentialDialogState extends State<_CredentialDialog> {
               "lib/pages/account_page.dart::_CredentialDialogState._save.closure#1.closure#2",
             );
             _error = _accountError(error);
-            _switchBlocked =
-                error is AccountException && error.code == 'unsettled' ||
-                error is XmlyException && error.code == 'usage_uncertain';
           });
       } finally {
         if (mounted)
@@ -1057,7 +915,7 @@ class _CredentialDialogState extends State<_CredentialDialog> {
                 if (widget.recoveryIdentity != null)
                   const Padding(
                     padding: EdgeInsets.only(top: 12),
-                    child: Text('使用原账号和原设备 ID。恢复后保留主账号选择；结果未知的扣时仍需核对。'),
+                    child: Text('使用原账号和原设备 ID。恢复后保留主账号选择。'),
                   )
                 else
                   CheckboxListTile(
@@ -1085,8 +943,6 @@ class _CredentialDialogState extends State<_CredentialDialog> {
                       color: Theme.of(context).colorScheme.error,
                     ),
                   ),
-                if (_switchBlocked && widget.recoveryIdentity == null)
-                  const Text('仅添加新账号时，可取消勾选“设为主账号”后重试。'),
                 if (_busy) const LinearProgressIndicator(),
               ],
             ),
@@ -1147,7 +1003,6 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
   String? _challenge, _error;
   Credentials? _candidate;
   bool _busy = false, _committing = false, _primary = true, _cancelled = false;
-  bool _switchBlocked = false;
 
   int get _cooldown {
     AppLog.instance.trace(
@@ -1258,13 +1113,10 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
             !mounted ||
             _cancelled)
           return;
-        // Keep the current code usable until the replacement send is confirmed.
-        _login.clear();
-        _challenge = null;
-        _code.clear();
         final response = await _login.sendSms(mobile, geetest);
         if (!mounted || _cancelled) return;
         _challenge = response['challenge_id'] as String;
+        _code.clear();
         _expiresAt = _watch.elapsed + const Duration(seconds: 600);
       } catch (error, stack) {
         _recordAccountError(error, stack);
@@ -1274,6 +1126,10 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
               "lib/pages/account_page.dart::_SmsLoginDialogState._send.closure#1.closure#3",
             );
             _error = _accountError(error);
+            if (_challenge != null && !_login.isChallengeActive(_challenge!)) {
+              _challenge = null;
+              _code.clear();
+            }
           });
       } finally {
         if (mounted)
@@ -1306,7 +1162,6 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
 
         _busy = true;
         _error = null;
-        _switchBlocked = false;
       });
       try {
         var candidate = _candidate;
@@ -1336,14 +1191,7 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
             );
 
             _error = _accountError(error);
-            _switchBlocked =
-                error is AccountException && error.code == 'unsettled' ||
-                error is XmlyException && error.code == 'usage_uncertain';
-            if (error is XmlyException &&
-                [
-                  'challenge_invalid',
-                  'challenge_expired',
-                ].contains(error.code)) {
+            if (_challenge != null && !_login.isChallengeActive(_challenge!)) {
               _challenge = null;
               _code.clear();
             }
@@ -1385,7 +1233,7 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('先完成安全验证，再由你确认发送短信。登录后仍需核验极速版可用听时；失败不替换原账号。'),
+                const Text('先完成安全验证，再由你确认发送短信。失败不替换原账号。'),
                 const SizedBox(height: 16),
                 if (_candidate != null)
                   const Text('短信验证已完成，可直接重试登录，无需重新发送短信。')
@@ -1467,8 +1315,6 @@ class _SmsLoginDialogState extends State<_SmsLoginDialog> {
                       color: Theme.of(context).colorScheme.error,
                     ),
                   ),
-                if (_switchBlocked)
-                  const Text('仅添加新账号时，可取消勾选“设为主账号”后重试，无需重新发送短信。'),
                 if (_busy) const LinearProgressIndicator(),
               ],
             ),

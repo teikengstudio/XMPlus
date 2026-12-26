@@ -43,7 +43,8 @@ class _AnnouncementDialogState extends State<AnnouncementDialog>
   bool _closing = false;
   bool _linkFailed = false;
   Dio? _images;
-  late final _downloads = <Uri, Future<Response<Uint8List>>>{};
+  static const _maxImageBytes = 8 * 1024 * 1024;
+  late final _downloads = <Uri, Future<Uint8List>>{};
 
   @override
   void initState() {
@@ -140,6 +141,42 @@ class _AnnouncementDialogState extends State<AnnouncementDialog>
     });
   }
 
+  Future<Uint8List> _downloadImage(Uri uri, Dio client) async {
+    AppLog.instance.trace(
+      'lib/common/widgets/announcement_dialog.dart::_AnnouncementDialogState._downloadImage',
+    );
+    final cancel = CancelToken();
+    final timeout = Timer(const Duration(seconds: 20), cancel.cancel);
+    StreamIterator<Uint8List>? chunks;
+    try {
+      final response = await client.getUri<ResponseBody>(
+        uri,
+        cancelToken: cancel,
+      );
+      final body = response.data;
+      if (body == null) return Uint8List(0);
+      chunks = StreamIterator(body.stream);
+      final length = int.tryParse(
+        response.headers[Headers.contentLengthHeader]?.firstOrNull ?? '',
+      );
+      if (length != null && length > _maxImageBytes) {
+        throw const FormatException('公告图片过大');
+      }
+      final bytes = BytesBuilder(copy: false);
+      while (await chunks.moveNext()) {
+        final chunk = chunks.current;
+        if (bytes.length + chunk.length > _maxImageBytes) {
+          throw const FormatException('公告图片过大');
+        }
+        bytes.add(chunk);
+      }
+      return bytes.takeBytes();
+    } finally {
+      timeout.cancel();
+      await chunks?.cancel();
+    }
+  }
+
   Widget _image(Uri uri, String? title, String? alt) {
     AppLog.instance.trace(
       'lib/common/widgets/announcement_dialog.dart::_AnnouncementDialogState._image',
@@ -150,23 +187,33 @@ class _AnnouncementDialogState extends State<AnnouncementDialog>
     // The default Markdown loader reads files, and NetworkImage follows HTTP redirects.
     final client = _images ??= Dio(
       BaseOptions(
-        responseType: ResponseType.bytes,
+        responseType: ResponseType.stream,
         followRedirects: false,
         receiveDataWhenStatusError: false,
         connectTimeout: const Duration(seconds: 10),
         receiveTimeout: const Duration(seconds: 10),
       ),
     );
-    return FutureBuilder(
-      future: _downloads[uri] ??= client.getUri<Uint8List>(uri),
+    final decodeWidth =
+        ((MediaQuery.sizeOf(context).width - 64).clamp(1.0, 440.0) *
+                MediaQuery.devicePixelRatioOf(context))
+            .ceil()
+            .clamp(1, 2048);
+    return FutureBuilder<Uint8List>(
+      future: _downloads[uri] ??= _downloadImage(uri, client),
       builder: (context, snapshot) {
         AppLog.instance.trace(
           'lib/common/widgets/announcement_dialog.dart::_AnnouncementDialogState._image.closure#1',
         );
-        final bytes = snapshot.data?.data;
+        final bytes = snapshot.data;
         if (bytes == null || bytes.isEmpty) return fallback;
-        return Image.memory(
-          bytes,
+        return Image(
+          image: ResizeImage(
+            MemoryImage(bytes),
+            width: decodeWidth,
+            height: 2048,
+            policy: ResizeImagePolicy.fit,
+          ),
           semanticLabel: label,
           errorBuilder: (context, error, stack) {
             AppLog.instance.trace(

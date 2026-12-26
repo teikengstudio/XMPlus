@@ -34,7 +34,7 @@ class AutoDownloadService {
   final bool Function(String identity, String trackId) hasTask;
   final Future<void> Function(
     String identity,
-    Track track,
+    List<Track> tracks,
     bool Function() allowed,
     Future<void> cancelled,
   )
@@ -283,7 +283,7 @@ class AutoDownloadService {
         "lib/services/auto_download_service.dart::AutoDownloadService.scanAlbum.closure#1",
       );
 
-      _flights.remove(key);
+      unawaited(_flights.remove(key));
     });
     _flights[key] = future;
     return future;
@@ -356,54 +356,52 @@ class AutoDownloadService {
         final record = _record(identity, albumId)!;
         final seen = _ids(record['seen']);
         final pending = _pending(record['pending'], albumId);
+        var discovered = false;
         for (final track in tracks) {
-          if (!seen.contains(track.id)) pending[track.id] = track;
-        }
-        // Durably remember additions BEFORE preparing permission/quota or tasks.
-        await update((value) {
-          AppLog.instance.trace(
-            "lib/services/auto_download_service.dart::AutoDownloadService._scan.closure#1.closure#1",
-          );
-
-          value['pending'] = pending.values.map((track) {
-            AppLog.instance.trace(
-              "lib/services/auto_download_service.dart::AutoDownloadService._scan.closure#1.closure#1.closure#1",
-            );
-            return track.toJson();
-          }).toList();
-        });
-        for (final track in pending.values) {
-          await checkpoint();
-          // Every existing state wins, including cancelled/failed/restored tasks.
-          if (!hasTask(identity, track.id)) {
-            await enqueueNew(identity, track, allowed, stop.future);
-            await checkpoint();
-            if (!hasTask(identity, track.id)) {
-              throw const XmlyException('auto_not_enqueued', '新声音未加入下载列表');
-            }
+          if (!seen.contains(track.id)) {
+            if (!pending.containsKey(track.id)) discovered = true;
+            pending[track.id] = track;
           }
+        }
+        // Persist new discoveries before admission. Failed items stay pending;
+        // existing tasks always win, including cancelled or restored tasks.
+        if (discovered) {
+          await update((value) {
+            AppLog.instance.trace(
+              "lib/services/auto_download_service.dart::AutoDownloadService._scan.closure#1.closure#1",
+            );
+            value['pending'] = [
+              for (final track in pending.values) track.toJson(),
+            ];
+          });
+        }
+        final additions = <Track>[
+          for (final track in pending.values)
+            if (!hasTask(identity, track.id)) track,
+        ];
+        if (additions.isNotEmpty) {
+          await checkpoint();
+          await enqueueNew(identity, additions, allowed, stop.future);
+          await checkpoint();
+        }
+        final admitted = <String>{
+          for (final track in pending.values)
+            if (hasTask(identity, track.id)) track.id,
+        };
+        if (admitted.isNotEmpty) {
           await update((value) {
             AppLog.instance.trace(
               "lib/services/auto_download_service.dart::AutoDownloadService._scan.closure#1.closure#2",
             );
-
-            final ids = _ids(value['seen'])..add(track.id);
-            value['seen'] = ids.toList();
-            value['pending'] = _pending(value['pending'], albumId).values
-                .where((item) {
-                  AppLog.instance.trace(
-                    "lib/services/auto_download_service.dart::AutoDownloadService._scan.closure#1.closure#2.closure#1",
-                  );
-                  return item.id != track.id;
-                })
-                .map((item) {
-                  AppLog.instance.trace(
-                    "lib/services/auto_download_service.dart::AutoDownloadService._scan.closure#1.closure#2.closure#2",
-                  );
-                  return item.toJson();
-                })
-                .toList();
+            value['seen'] = (_ids(value['seen'])..addAll(admitted)).toList();
+            value['pending'] = [
+              for (final track in _pending(value['pending'], albumId).values)
+                if (!admitted.contains(track.id)) track.toJson(),
+            ];
           });
+        }
+        if (admitted.length != pending.length) {
+          throw const XmlyException('auto_not_enqueued', '新声音未加入下载列表');
         }
         _errors.remove(key);
       } on _StaleConsent {
@@ -481,10 +479,8 @@ class AutoDownloadService {
     );
     return switch (error) {
       XmlyException(code: 'content_removed') => '自动下载已停止：专辑已下架',
-      XmlyException(code: 'usage_uncertain') => '自动下载已停止：请先核对未确认的听时',
-      XmlyException(code: 'insufficient_quota') => '自动下载已停止：听时不足',
       XmlyException(code: 'login_expired') => '自动下载已停止：请重新登录原账号',
-      _ => '自动下载未完成，请检查原账号、听时和下载目录后重新检查专辑',
+      _ => '自动下载未完成，请检查原账号和下载目录后重新检查专辑',
     };
   }
 
@@ -505,11 +501,6 @@ class AutoDownloadService {
           'login_required',
           'login_expired',
           'auth_required',
-          'confirmation_required',
-          'confirmation_changed',
-          'content_removed',
-          'insufficient_quota',
-          'usage_uncertain',
         }.contains(error.code))
       return;
     if (!AppLog.instance.errorWasRecorded(error)) {

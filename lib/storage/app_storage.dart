@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -39,6 +40,7 @@ class AppStorage {
   final RandomAccessFile _lockFile;
   final Lock _writes = Lock();
   Map<String, dynamic> _state;
+  int _stateBytes = 0;
   late final _StateJournal _journal;
   bool _closed = false;
   bool _lockClosed = false, _lockUnlocked = false;
@@ -179,6 +181,10 @@ class AppStorage {
           await storage._journal.replay(state);
           _validate(state);
           storage._state = _freezeMap(state);
+          storage._stateBytes = utf8.encode(jsonEncode(storage._state)).length;
+          if (storage._stateBytes > maxStateBytes) {
+            throw const StorageException('too_large', '资料超过大小限制');
+          }
         } catch (error, stack) {
           if (error is StorageException) rethrow;
           AppLog.instance.write(
@@ -196,6 +202,7 @@ class AppStorage {
           AppLog.instance.linkError(replacement, error);
           throw replacement;
         }
+        await storage._journal.removeTemporaryFiles();
         if ((storage.state['settings'] as Map).containsKey(
           'showRequestFailureBanner',
         )) {
@@ -274,16 +281,19 @@ class AppStorage {
         }
         final next = _StateJournal.copy(_state) as Map<String, dynamic>;
         update(next);
-        final List<int> bytes;
         final changes = <List<dynamic>>[];
+        late final Map<String, dynamic> frozen;
+        late final int nextBytes;
         try {
           if (next.containsKey(_StateJournal.metadataKey)) {
             throw const StorageException('corrupt', '资料包含保留字段');
           }
-          _validate(next);
-          _StateJournal.diff(_state, next, const [], changes);
+          _validate(next, previous: _state);
+          frozen = _freezeMap(next);
+          nextBytes =
+              _stateBytes +
+              _StateJournal.diff(_state, frozen, const [], changes);
           if (changes.isEmpty) return;
-          bytes = utf8.encode(jsonEncode(next));
         } catch (error, stack) {
           AppLog.instance.write(
             error is StorageException && error.code == 'secret_in_state'
@@ -298,13 +308,13 @@ class AppStorage {
           );
           rethrow;
         }
-        if (bytes.length > maxStateBytes) {
+        if (nextBytes > maxStateBytes) {
           throw const StorageException('too_large', '资料超过大小限制，未保存更改');
         }
         try {
-          final frozen = _freezeMap(next);
-          await _journal.commit(next, bytes, changes);
+          await _journal.commit(frozen, changes);
           _state = frozen;
+          _stateBytes = nextBytes;
         } catch (error, stack) {
           if (error is StorageException) rethrow;
           AppLog.instance.write(
@@ -377,25 +387,29 @@ class AppStorage {
     });
   }
 
-  static void _validate(Map<String, dynamic> value) {
+  static void _validate(
+    Map<String, dynamic> value, {
+    Map<String, dynamic>? previous,
+  }) {
     AppLog.instance.trace("lib/storage/app_storage.dart::AppStorage._validate");
 
-    if (value['schemaVersion'] != 1 ||
-        value['settings'] is! Map ||
-        value['accounts'] is! Map ||
-        value['downloads'] is! List ||
-        value['library'] is! Map ||
-        (value.containsKey('history') && value['history'] is! Map) ||
-        (value.containsKey('officialProgress') &&
-            value['officialProgress'] is! Map) ||
-        value['queue'] is! Map ||
-        (value['activeAccountId'] != null &&
-            value['activeAccountId'] is! String) ||
-        (value['primaryAccountId'] != null &&
-            value['primaryAccountId'] is! String)) {
+    final root = value is _DraftMap ? value._values : value;
+    if (root['schemaVersion'] != 1 ||
+        root['settings'] is! Map ||
+        root['accounts'] is! Map ||
+        root['downloads'] is! List ||
+        root['library'] is! Map ||
+        (root.containsKey('history') && root['history'] is! Map) ||
+        (root.containsKey('officialProgress') &&
+            root['officialProgress'] is! Map) ||
+        root['queue'] is! Map ||
+        (root['activeAccountId'] != null &&
+            root['activeAccountId'] is! String) ||
+        (root['primaryAccountId'] != null &&
+            root['primaryAccountId'] is! String)) {
       throw const StorageException('corrupt', '资料格式无效，未保存更改');
     }
-    final cleanup = value['credentialCleanup'];
+    final cleanup = root['credentialCleanup'];
     if (cleanup != null &&
         (cleanup is! List ||
             cleanup.any((key) {
@@ -404,9 +418,11 @@ class AppStorage {
             }))) {
       throw const StorageException('corrupt', '凭据清理记录格式无效');
     }
-    void inspect(Object? node) {
-      // Trace-exempt hot path: validation visits every persisted value.
-
+    void inspect(Object? node, Object? before) {
+      // Trace-exempt hot path: unchanged frozen subtrees were already validated.
+      if (identical(node, before)) return;
+      if (node is _DraftMap) node = node._values;
+      if (node is _DraftList) node = node._values;
       if (node is Map) {
         for (final entry in node.entries) {
           if (entry.key is! String ||
@@ -423,30 +439,39 @@ class AppStorage {
               }.contains(entry.key)) {
             throw const StorageException('secret_in_state', '登录秘密不能写入资料文件');
           }
-          inspect(entry.value);
+          inspect(entry.value, before is Map ? before[entry.key] : null);
         }
       } else if (node is List) {
-        for (final item in node) {
-          inspect(item);
+        for (var i = 0; i < node.length; i++) {
+          inspect(
+            node[i],
+            before is List && i < before.length ? before[i] : null,
+          );
         }
       } else if (node is num && !node.isFinite) {
         throw const StorageException('corrupt', '资料包含无效数字');
       }
     }
 
-    inspect(value);
+    inspect(value, previous);
     // Accept legacy libraries, but never retain their local favorites.
-    for (final library in (value['library'] as Map).values) {
-      if (library is Map) library.remove('favorites');
+    final libraries = root['library'] as Map;
+    final entries = libraries is _DraftMap ? libraries._values : libraries;
+    for (final entry in entries.entries) {
+      final library = entry.value;
+      if (library is Map && library.containsKey('favorites')) {
+        (((value['library'] as Map)[entry.key]) as Map).remove('favorites');
+      }
     }
     // Keep the cloud-report outbox, not the legacy local history/read model.
+    final history = value.remove('history') as Map?;
+    if (history == null && root.containsKey('officialProgress')) return;
     final progress = value.putIfAbsent('officialProgress', () {
       AppLog.instance.trace(
         "lib/storage/app_storage.dart::AppStorage._validate.closure#2",
       );
       return <String, dynamic>{};
     }) as Map;
-    final history = value.remove('history') as Map?;
     for (final entry in history?.entries ?? const <MapEntry>[]) {
       final pending = entry.value is Map ? entry.value['pending'] : null;
       if (pending is! Map) continue;
@@ -465,21 +490,52 @@ class AppStorage {
 
   static Map<String, dynamic> _freezeMap(Map<String, dynamic> value) {
     // Trace-exempt hot path: recursive freezing is covered by operation traces.
-    return Map.unmodifiable(
-      value.map((key, item) {
-        // Trace-exempt hot path: one invocation per map field.
-        return MapEntry(key, _freeze(item));
-      }),
-    );
+    final source = value is _DraftMap ? value._values : value;
+    final base = value is _DraftMap ? value._base : null;
+    final result = <String, dynamic>{};
+    var unchanged = base != null && base.length == source.length;
+    final keys = base?.keys.iterator;
+    for (final entry in source.entries) {
+      final item = base != null && identical(entry.value, base[entry.key])
+          ? entry.value
+          : _freeze(entry.value);
+      result[entry.key] = item;
+      if (keys != null &&
+          (!keys.moveNext() ||
+              keys.current != entry.key ||
+              !identical(item, base![entry.key]))) {
+        unchanged = false;
+      }
+    }
+    return unchanged ? base! : Map.unmodifiable(result);
   }
 
   static Object? _freeze(Object? value) {
     // Trace-exempt hot path: one invocation per persisted value.
-    return value is Map<String, dynamic>
-        ? _freezeMap(value)
-        : value is List
-        ? List.unmodifiable(value.map(_freeze))
-        : value;
+    if (value is Map<String, dynamic>) return _freezeMap(value);
+    if (value is _DraftList) {
+      final result = <dynamic>[];
+      var unchanged = value._base.length == value._values.length;
+      for (var i = 0; i < value._values.length; i++) {
+        final item =
+            i < value._base.length &&
+                identical(value._values[i], value._base[i])
+            ? value._values[i]
+            : _freeze(value._values[i]);
+        result.add(item);
+        if (i >= value._base.length || !identical(item, value._base[i])) {
+          unchanged = false;
+        }
+      }
+      return unchanged ? value._base : List.unmodifiable(result);
+    }
+    if (value is Map) {
+      return Map<String, dynamic>.unmodifiable({
+        for (final entry in value.entries)
+          entry.key as String: _freeze(entry.value),
+      });
+    }
+    return value is List ? List.unmodifiable(value.map(_freeze)) : value;
   }
 
   static Future<void> _replaceFile(String temporary, String destination) async {

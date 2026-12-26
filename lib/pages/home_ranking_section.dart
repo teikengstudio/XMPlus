@@ -43,7 +43,7 @@ class _HomeRankingSectionState extends State<HomeRankingSection> {
     );
 
     super.initState();
-    _load();
+    unawaited(_load());
   }
 
   @override
@@ -55,7 +55,7 @@ class _HomeRankingSectionState extends State<HomeRankingSection> {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.client, widget.client) ||
         oldWidget.categoryId != widget.categoryId)
-      _load();
+      unawaited(_load());
   }
 
   Future<void> _load() async {

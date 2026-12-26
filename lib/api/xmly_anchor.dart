@@ -185,30 +185,6 @@ class XmlyAnchor {
     AppLog.instance.trace("lib/api/xmly_anchor.dart::XmlyAnchor.profile");
 
     final id = xmlyIdentifier(uid);
-    if (client.credentials != null) {
-      final row = await _mobileAnchorInfo(id);
-      final ext = xmlyMap(row['anchorExt']);
-      final counts = xmlyMap(row['count']);
-      final verify = xmlyMap(ext['verify']);
-      final nickname = _text(row['title']);
-      if (nickname.isEmpty) throw _invalid;
-      final location = <String>{_text(ext['province']), _text(ext['city'])}
-        ..remove('');
-      return AnchorProfile(
-        uid: id,
-        nickname: nickname,
-        avatar: _mobileImage(row['cover']),
-        intro: _text(row['summary']),
-        verification: _text(verify['ptitle']),
-        verified: verify['isVerified'] == true,
-        level: xmlyPositive(ext['anchorGrade']),
-        location: location.join(' · '),
-        fans: _count(counts['anchorFansCount']),
-        following: _count(counts['anchorFolloweeCount']),
-        albums: _count(counts['anchorAlbumCount']),
-        tracks: _count(counts['anchorTrackCount']),
-      );
-    }
     final data = await _get('/revision/user/basic', {'uid': id});
     if ('${data['uid']}' != id) throw _invalid;
     final nickname = _text(data['nickName']);
@@ -278,78 +254,6 @@ class XmlyAnchor {
     int pageSize = 10,
   }) async {
     AppLog.instance.trace("lib/api/xmly_anchor.dart::XmlyAnchor.albums");
-
-    if (client.credentials != null) {
-      if (page < 1 || page > 10000 || pageSize < 1 || pageSize > 100) {
-        throw const XmlyException('invalid_page', '无法继续翻页，请刷新后重试');
-      }
-      final id = xmlyIdentifier(uid);
-      final response = await client.request(
-        'GET',
-        XmlyClient.mobile,
-        '/mobile-user/v3/artist/album/ts-${DateTime.now().millisecondsSinceEpoch}',
-        query: {
-          'toUid': id,
-          'pageId': page,
-          'orderBy': 0,
-          'finishStatus': 0,
-          'paidType': 0,
-        },
-      );
-      final data = xmlyMap(response['data']);
-      final card = xmlyMap(data['card']);
-      // Mobile pages always advance twelve slots, even on the short last page.
-      const stride = 12;
-      if (_count(data['offset']) != page * stride) {
-        throw const XmlyException('repeated_page', '列表分页未前进，请刷新后重试');
-      }
-      if (card['cardType'] != 'ArtistPageAllAlbumListModule') throw _invalid;
-      final rawBody = card['body'];
-      final rows = rawBody ?? const [];
-      final hasMore = card['hasMore'];
-      final total = _count(
-        xmlyMap(xmlyMap(card['header'])['count'])['anchorAlbumCount'],
-      );
-      if (rows is! List ||
-          rows.length > stride ||
-          (rawBody != null && (hasMore is! bool || total == null))) {
-        throw _invalid;
-      }
-      final items = <AnchorAlbum>[];
-      for (final value in rows) {
-        final row = xmlyMap(value);
-        final ext = xmlyMap(row['albumExt']);
-        final number = xmlyPositive(row['id']);
-        if (number == null ||
-            '${ext['albumId']}' != '$number' ||
-            _text(row['title']).isEmpty)
-          throw _invalid;
-        items.add(
-          AnchorAlbum(
-            album: Album.fromApi({
-              'albumId': '$number',
-              'uid': id,
-              'title': row['title'],
-              'cover_url': _mobileImage(row['cover'])?.toString(),
-              'intro': row['summary'],
-              'isPaid': ext['isPaid'],
-              'isFinished': ext['isFinished'],
-              'tracks': xmlyMap(row['count'])['albumTrackCount'],
-            }),
-            playCount: _count(xmlyMap(row['count'])['albumPlayTimesCount']),
-          ),
-        );
-      }
-      return AnchorContentPage(
-        items: items,
-        page: page,
-        pageSize: stride,
-        total: total,
-        reportedTotal: total,
-        // The server can leave hasMore true on a three-item final page.
-        hasMore: hasMore == true && (total == null || page * stride < total),
-      );
-    }
 
     final pc = pageSize == 10;
     return _content<AnchorAlbum>(

@@ -35,12 +35,6 @@ class DownloadStopped implements Exception {
   const DownloadStopped();
 }
 
-/// Carries only the locally selected message from a failed permission preview.
-class _DownloadUnavailable implements Exception {
-  const _DownloadUnavailable(this.message);
-  final String message;
-}
-
 /// Cooperative cancellation also interrupts cooldowns. A backend must checkpoint
 /// before opening a request and between chunks, and close its response on stop.
 class DownloadControl {
@@ -147,32 +141,14 @@ class DownloadControl {
 }
 
 class DownloadBatchItem {
-  DownloadBatchItem._(
-    this.track,
-    this.seconds,
-    this.expectedBalance,
-    this.taskId,
-    this.accountIdentity, [
-    this.error,
-    this.attemptedAccounts = const [],
-    this._failure,
-    this._failureStack,
-  ]) {
+  DownloadBatchItem._(this.track, this.taskId, this.accountIdentity) {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadBatchItem._",
     );
   }
   final Track track;
-
-  /// New seconds to debit; zero for a free track or the original paid task.
-  final int seconds;
-  final int? expectedBalance;
   final String? taskId;
   final String accountIdentity;
-  final String? error;
-  final List<String> attemptedAccounts;
-  final Object? _failure;
-  final StackTrace? _failureStack;
 }
 
 class DownloadBatch {
@@ -181,7 +157,6 @@ class DownloadBatch {
     required this.rootDirectory,
     required this.settings,
     required this.items,
-    required this.balance,
     required this.createdAt,
     required this.owner,
     this.album,
@@ -193,7 +168,6 @@ class DownloadBatch {
   final String accountIdentity, rootDirectory;
   final Map<String, dynamic> settings;
   final List<DownloadBatchItem> items;
-  final int? balance;
   final DateTime createdAt;
   final DownloadService owner;
   final DownloadAlbumJob? album;
@@ -224,18 +198,6 @@ class DownloadBatch {
         return item.track;
       }),
     );
-  }
-
-  int get totalSeconds {
-    AppLog.instance.trace(
-      "lib/services/download_service.dart::DownloadBatch.totalSeconds.get",
-    );
-    return items.fold(0, (sum, item) {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadBatch.totalSeconds.get.closure#1",
-      );
-      return sum + item.seconds;
-    });
   }
 }
 
@@ -315,7 +277,6 @@ class DownloadService {
     required this.anonymous,
     this.processOnly,
     this.discardSource,
-    this.beforeAdmission,
   }) {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService.new",
@@ -329,8 +290,6 @@ class DownloadService {
   final DownloadProcessing? processOnly;
   final Future<void> Function(DownloadTask)? discardSource;
   final XmlyClient anonymous;
-  final Future<int?> Function(String identity, XmlyClient client)?
-  beforeAdmission;
   final Map<String, DownloadAlbumJob> _albums = {};
   final Map<String, Future<void>> _albumWorkers = {};
   List<DownloadAlbumJob> get albumJobs {
@@ -346,6 +305,8 @@ class DownloadService {
   final Map<String, Lock> _admissionOrder = {};
   final StreamController<void> _changes = StreamController<void>.broadcast();
   final Map<String, DownloadTask> _tasks = {};
+  final Map<String, int> _persistedIndices = {};
+  Timer? _progressNotification;
   final Map<String, ({DownloadControl control, Future<void> done})> _workers =
       {};
   final Map<String, int> _stopping = {};
@@ -354,6 +315,7 @@ class DownloadService {
   final Map<String, Completer<void>> _albumStops = {};
   final Set<String> _albumRechecks = {};
   final Set<String> _freshResolves = {};
+  final Set<String> _billed = {};
   bool _loaded = false, _closed = false, _suspended = false;
   int _queueGeneration = 0;
   String? _priority;
@@ -408,7 +370,6 @@ class DownloadService {
             item = item.copyWith(
               state: DownloadState.paused,
               bytesPerSecond: 0,
-              retryAt: null,
               processingFailed:
                   item.processingFailed ||
                   item.state == DownloadState.processing,
@@ -423,9 +384,19 @@ class DownloadService {
         for (final value
             in storage.state['downloadAlbums'] as List? ?? const []) {
           final job = DownloadAlbumJob.fromJson(value as Map);
-          if (job.state != 'completed' && job.state != 'cancelled')
-            job.state = 'paused';
           job.taskIds = job.taskIds.where(restored.containsKey).toList();
+          if (job.state == 'cancelled' ||
+              job.state == 'completed' &&
+                  job.taskIds.every((id) {
+                    AppLog.instance.trace(
+                      'lib/services/download_service.dart::DownloadService.load.closure#1.closure#1',
+                    );
+                    return restored[id]!.state == DownloadState.completed ||
+                        restored[id]!.state == DownloadState.cancelled;
+                  })) {
+            continue;
+          }
+          job.state = 'paused';
           final existing = _unfinishedAlbum(
             job.albumId,
             job.accountIdentity,
@@ -433,9 +404,7 @@ class DownloadService {
             job.settings,
             source: restoredAlbums.values,
           );
-          if (existing == null ||
-              job.state == 'completed' ||
-              job.state == 'cancelled') {
+          if (existing == null) {
             restoredAlbums[job.id] = job;
           } else {
             // Keep every child/receipt identity and every observed track,
@@ -478,6 +447,7 @@ class DownloadService {
       _queueGeneration++;
       _tasks.clear();
       _automaticGuards.clear();
+      _billed.clear();
       _albums.clear();
       _loaded = false;
       _suspended = true;
@@ -520,10 +490,7 @@ class DownloadService {
       'lib/services/download_service.dart::DownloadService._unfinishedAlbum',
     );
     final path = absoluteFilePath(root);
-    // Billing preview is transient; fold only this album's tag overrides into
-    // the identity so editing another album's tags cannot create a new job.
-    final effective = _taskSettings(settings, Track(id: '1', albumId: albumId))
-      ..remove('billingPreviewPending');
+    final effective = _taskSettings(settings, Track(id: '1', albumId: albumId));
     // ponytail: scan the short job list; index by identity if it grows large.
     for (final job in source ?? _albums.values) {
       if (job.state == 'completed' ||
@@ -535,7 +502,7 @@ class DownloadService {
       final previous = _taskSettings(
         job.settings,
         Track(id: '1', albumId: albumId),
-      )..remove('billingPreviewPending');
+      );
       if (_sameSettings(previous, effective)) return job;
     }
     return null;
@@ -572,7 +539,6 @@ class DownloadService {
     required String accountIdentity,
     required String rootDirectory,
     required Map<String, dynamic> settings,
-    bool previewBilling = true,
     Future<void>? cancelled,
     Future<void> Function()? checkpoint,
   }) async {
@@ -589,7 +555,6 @@ class DownloadService {
           'trackIds': [for (final track in tracks) track.id],
           'accountIdentity': accountIdentity,
           'rootDirectory': rootDirectory,
-          'previewBilling': previewBilling,
           'download': settings['download'],
           'media': settings['media'],
           'tags': settings['tags'],
@@ -642,20 +607,9 @@ class DownloadService {
       if (order != 0) return order;
       return a.position.compareTo(b.position);
     });
-    return _preview(
-      accountIdentity,
-      rootDirectory,
-      snapshot,
-      sorted.map((entry) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService.prepare.closure#3",
-        );
-        return (track: entry.track, taskId: entry.taskId);
-      }).toList(),
-      previewBilling: previewBilling,
-      cancelled: cancelled,
-      checkpoint: checkpoint,
-    );
+    return _batch(accountIdentity, rootDirectory, snapshot, [
+      for (final entry in sorted) (track: entry.track, taskId: entry.taskId),
+    ]);
   }
 
   Future<DownloadBatch> prepareAlbum(
@@ -663,7 +617,6 @@ class DownloadService {
     required String accountIdentity,
     required String rootDirectory,
     required Map<String, dynamic> settings,
-    bool previewBilling = true,
   }) async {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService.prepareAlbum",
@@ -678,7 +631,6 @@ class DownloadService {
           'albumId': albumId,
           'accountIdentity': accountIdentity,
           'rootDirectory': rootDirectory,
-          'previewBilling': previewBilling,
           'download': settings['download'],
           'media': settings['media'],
           'tags': settings['tags'],
@@ -723,18 +675,11 @@ class DownloadService {
         return track.id;
       }).toList(),
     );
-    return _preview(
-      accountIdentity,
-      rootDirectory,
-      snapshot,
-      [
-        for (final track in first.tracks)
-          if (!_duplicate(accountIdentity, track.id))
-            (track: track, taskId: _missingTask(track.id)?.id),
-      ],
-      album: job,
-      previewBilling: previewBilling,
-    );
+    return _batch(accountIdentity, rootDirectory, snapshot, [
+      for (final track in first.tracks)
+        if (!_duplicate(accountIdentity, track.id))
+          (track: track, taskId: _missingTask(track.id)?.id),
+    ], album: job);
   }
 
   Future<AlbumPage> _albumPage(
@@ -880,20 +825,50 @@ class DownloadService {
         );
       }
       if (job.state == 'completed' || job.state == 'cancelled') return;
-      _albumRechecks.add(id);
-      job.state = 'running';
-      job.error = null;
-      await _updates.synchronized(() {
+      await Future.wait([
+        for (final taskId in job.taskIds)
+          if (_workers[taskId] case final worker?)
+            if (worker.control.paused || worker.control.cancelled) worker.done,
+      ]);
+      await _updates.synchronized(() async {
         AppLog.instance.trace(
           "lib/services/download_service.dart::DownloadService.resumeAlbum.closure#1.closure#1",
         );
-        return _save(_tasks);
+        final nextJob = DownloadAlbumJob.fromJson(job.toJson())
+          ..state = 'running'
+          ..error = null;
+        final next = Map<String, DownloadTask>.from(_tasks);
+        final resumed = <DownloadTask>[];
+        for (final taskId in job.taskIds) {
+          final item = task(taskId);
+          if (item.state == DownloadState.paused ||
+              item.state == DownloadState.failed) {
+            next[taskId] = item.copyWith(
+              outputMissing: false,
+              outputDeleted: false,
+              state: DownloadState.queued,
+              error: null,
+              attemptedAccounts: const [],
+            );
+            resumed.add(next[taskId]!);
+          }
+        }
+        await _save(
+          next,
+          albums: [
+            for (final current in _albums.values)
+              if (current.id != id) current,
+            nextJob,
+          ],
+        );
+        for (final item in resumed) {
+          _automaticGuards.remove(item.id);
+          _state(item, previous: _tasks[item.id]);
+          _tasks[item.id] = item;
+        }
+        _albums[id] = nextJob;
+        _albumRechecks.add(id);
       });
-      for (final taskId in job.taskIds) {
-        final item = task(taskId);
-        if (item.state == DownloadState.paused && !item.needsConfirmation)
-          await _resume(taskId);
-      }
       _suspended = false;
       _notify();
       _pump();
@@ -913,8 +888,7 @@ class DownloadService {
             AppLog.instance.trace(
               "lib/services/download_service.dart::DownloadService._pumpAlbums.closure#1",
             );
-            return _workers.containsKey(id) ||
-                task(id).active && !task(id).needsConfirmation;
+            return _workers.containsKey(id) || task(id).active;
           }))
         continue;
       final done = Completer<void>();
@@ -925,7 +899,7 @@ class DownloadService {
             "lib/services/download_service.dart::DownloadService._pumpAlbums.closure#2",
           );
 
-          _albumWorkers.remove(job.id);
+          unawaited(_albumWorkers.remove(job.id));
           done.complete();
           _pump();
         }),
@@ -969,17 +943,55 @@ class DownloadService {
           return;
         }
         if (job.page * xmlyAlbumPageSize >= job.total) {
-          job.state = 'completed';
-          await _updates.synchronized(() {
+          await _updates.synchronized(() async {
             AppLog.instance.trace(
               "lib/services/download_service.dart::DownloadService._advanceAlbum.closure#1.closure#1",
             );
-            return _save(_tasks);
+            await checkpoint();
+            final children = [for (final id in job.taskIds) task(id)];
+            final failed = children.any((item) {
+              AppLog.instance.trace(
+                'lib/services/download_service.dart::DownloadService._advanceAlbum.closure#1.closure#1.closure#1',
+              );
+              return item.state == DownloadState.failed;
+            });
+            final paused = children.any((item) {
+              AppLog.instance.trace(
+                'lib/services/download_service.dart::DownloadService._advanceAlbum.closure#1.closure#1.closure#2',
+              );
+              return item.state == DownloadState.paused;
+            });
+            final next = DownloadAlbumJob.fromJson(job.toJson())
+              ..state = failed
+                  ? 'failed'
+                  : paused
+                  ? 'paused'
+                  : 'completed'
+              ..error = failed
+                  ? '部分声音下载失败，请重试'
+                  : paused
+                  ? '部分声音已暂停，请继续'
+                  : null;
+            await _save(
+              _tasks,
+              albums: [
+                for (final current in _albums.values)
+                  if (current.id != job.id) current,
+                next,
+              ],
+            );
+            if (!allowed()) return;
+            if (next.state == 'completed') {
+              _albums.remove(job.id);
+              _albumRechecks.remove(job.id);
+            } else {
+              _albums[job.id] = next;
+            }
+            for (final id in job.taskIds) {
+              _automaticGuards.remove(id);
+            }
+            _notify();
           });
-          for (final id in job.taskIds) {
-            _automaticGuards.remove(id);
-          }
-          _notify();
           return;
         }
         AlbumPage page;
@@ -1157,44 +1169,29 @@ class DownloadService {
       "lib/services/download_service.dart::DownloadService._admitAlbumPage",
     );
 
-    final batch = await _preview(
-      job.accountIdentity,
-      job.rootDirectory,
-      job.settings,
-      [
-        for (final track in tracks)
-          // The committed cursor already handled a manually removed child.
-          // Keep existing records retryable without refilling deleted records.
-          if ((!job.seen.contains(track.id) ||
-                  _tasks.values.any((item) {
-                    AppLog.instance.trace(
-                      "lib/services/download_service.dart::DownloadService._admitAlbumPage.closure#1",
-                    );
-                    return item.track.id == track.id;
-                  })) &&
-              !_duplicate(job.accountIdentity, track.id) &&
-              !_tasks.values.any((item) {
-                AppLog.instance.trace(
-                  "lib/services/download_service.dart::DownloadService._admitAlbumPage.closure#2",
-                );
-                return item.track.id == track.id &&
-                    (item.outputDeleted ||
-                        item.state == DownloadState.cancelled &&
-                            !_hasDebit(
-                              item.accountIdentity,
-                              item.id,
-                              track.id,
-                            ));
-              }))
-            (track: track, taskId: _missingTask(track.id)?.id),
-      ],
-      album: next,
-      previewBilling: job.settings['billingPreviewPending'] != true,
-      cancelled: cancelled,
-      checkpoint: checkpoint,
-    );
+    final batch = _batch(job.accountIdentity, job.rootDirectory, job.settings, [
+      for (final track in tracks)
+        // The committed cursor already handled a manually removed child.
+        // Keep existing records retryable without refilling deleted records.
+        if ((!job.seen.contains(track.id) ||
+                _tasks.values.any((item) {
+                  AppLog.instance.trace(
+                    "lib/services/download_service.dart::DownloadService._admitAlbumPage.closure#1",
+                  );
+                  return item.track.id == track.id;
+                })) &&
+            !_duplicate(job.accountIdentity, track.id) &&
+            !_tasks.values.any((item) {
+              AppLog.instance.trace(
+                "lib/services/download_service.dart::DownloadService._admitAlbumPage.closure#2",
+              );
+              return item.track.id == track.id &&
+                  (item.outputDeleted || item.state == DownloadState.cancelled);
+            }))
+          (track: track, taskId: _missingTask(track.id)?.id),
+    ], album: next);
     await checkpoint();
-    await _enqueue(batch, confirmed: true, allowed: allowed);
+    await _enqueue(batch, allowed: allowed);
   }
 
   Future<void> refreshAlbum(String id) async {
@@ -1206,328 +1203,29 @@ class DownloadService {
     await resumeAlbum(id);
   }
 
-  /// Re-confirming a changed fee/balance keeps the original task and its receipt.
-  Future<DownloadBatch> prepareRetry(String taskId) async {
-    AppLog.instance.trace(
-      "lib/services/download_service.dart::DownloadService.prepareRetry",
-    );
-
-    _ensureOpen();
-    final item = task(taskId);
-    if (_workers.containsKey(taskId) || item.state == DownloadState.completed) {
-      throw const XmlyException('task_busy', '请先暂停此任务');
-    }
-    await _checkRoot(item.rootDirectory, item.settings);
-    return _preview(item.accountIdentity, item.rootDirectory, item.settings, [
-      (track: item.track, taskId: item.id),
-    ]);
-  }
-
-  Future<DownloadBatch> _preview(
+  DownloadBatch _batch(
     String identity,
     String root,
     Map<String, dynamic> settings,
     List<({Track track, String? taskId})> selected, {
     DownloadAlbumJob? album,
-    DownloadControl? control,
-    bool previewBilling = true,
-    Future<void>? cancelled,
-    Future<void> Function()? checkpoint,
   }) {
     AppLog.instance.trace(
-      "lib/services/download_service.dart::DownloadService._preview",
-    );
-    return AppLog.instance.runWithErrorScope(() async {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._preview.closure#1",
-      );
-
-      await _requireMediaTools(
-        settings: settings,
-        control: control,
-        cancelled: cancelled,
-        checkpoint: checkpoint ?? control?.checkpoint,
-      );
-      if (!previewBilling) {
-        final deferred = {...settings, 'billingPreviewPending': true};
-        return DownloadBatch._(
-          accountIdentity: identity,
-          rootDirectory: absoluteFilePath(root),
-          settings: deferred,
-          items: List.unmodifiable([
-            for (final selection in selected)
-              DownloadBatchItem._(
-                selection.track,
-                0,
-                null,
-                selection.taskId,
-                _selectionIdentity(identity, selection.taskId),
-              ),
-          ]),
-          balance: null,
-          createdAt: DateTime.now(),
-          owner: this,
-          album: album == null
-              ? null
-              : DownloadAlbumJob.fromJson({
-                  ...album.toJson(),
-                  'settings': deferred,
-                }),
-        );
-      }
-      final items = <DownloadBatchItem>[];
-      final balances = <String, int>{}, reserved = <String, int>{};
-      final refreshed = <String>{};
-      for (final selection in selected) {
-        Object? failure;
-        StackTrace? failureStack;
-        DownloadBatchItem? item;
-        final attempted = <String>[];
-        final selectionIdentity = _selectionIdentity(
-          identity,
-          selection.taskId,
-        );
-        final candidates = _candidates(
-          selectionIdentity,
-          settings,
-          taskId: selection.taskId,
-          trackId: selection.track.id,
-        );
-        for (final candidate in candidates) {
-          attempted.add(candidate);
-          try {
-            Future<DownloadBatchItem> read(XmlyClient client) async {
-              AppLog.instance.trace(
-                "lib/services/download_service.dart::DownloadService._preview.closure#1.read",
-              );
-
-              await checkpoint?.call();
-              await control?.checkpoint();
-              if (candidate != 'anonymous' && ledger.isBlocked(candidate)) {
-                Future<void> refreshPending() {
-                  AppLog.instance.trace(
-                    "lib/services/download_service.dart::DownloadService._preview.closure#1.read.refreshPending",
-                  );
-                  return ledger.settleForDownload(candidate);
-                }
-
-                await readRequests(
-                  client,
-                  settings,
-                  refreshPending,
-                  control: control,
-                  cancelled: cancelled,
-                  checkpoint: checkpoint,
-                );
-              }
-              final receipt = _receipt(
-                candidate,
-                selection.taskId,
-                selection.track.id,
-              );
-              final quality =
-                  (settings['download'] as Map?)?['quality'] as String?;
-              final cached =
-                  receipt == null || _freshResolves.contains(selection.taskId)
-                  ? null
-                  : await readRequests(
-                      client,
-                      settings,
-                      () {
-                        AppLog.instance.trace(
-                          "lib/services/download_service.dart::DownloadService._preview.closure#1.read.closure#1",
-                        );
-                        return client.cachedPrepaidAudio(
-                          selection.track.id,
-                          quality: quality,
-                        );
-                      },
-                      control: control,
-                      cancelled: cancelled,
-                      checkpoint: checkpoint,
-                    );
-              if (cached == null &&
-                  candidate != 'anonymous' &&
-                  !refreshed.contains(candidate)) {
-                await readRequests(
-                  client,
-                  settings,
-                  () async {
-                    AppLog.instance.trace(
-                      "lib/services/download_service.dart::DownloadService._preview.closure#1.read.closure#2",
-                    );
-                    return await beforeAdmission?.call(candidate, client);
-                  },
-                  control: control,
-                  cancelled: cancelled,
-                  checkpoint: checkpoint,
-                );
-                refreshed.add(candidate);
-              }
-              await control?.checkpoint();
-              final audio =
-                  cached ??
-                  await readRequests<ResolvedAudio>(
-                    client,
-                    settings,
-                    () {
-                      AppLog.instance.trace(
-                        "lib/services/download_service.dart::DownloadService._preview.closure#1.read.closure#3",
-                      );
-                      return client.resolve(
-                        selection.track.id,
-                        quality: quality,
-                      );
-                    },
-                    control: control,
-                    cancelled: cancelled,
-                    checkpoint: checkpoint,
-                  );
-              _identity(audio, candidate, selection.track.id);
-              final seconds = _reward(audio) && receipt == null
-                  ? _fee(audio.track)
-                  : 0;
-              int? expected;
-              if (seconds > 0) {
-                if (!balances.containsKey(candidate)) {
-                  await readRequests(
-                    client,
-                    settings,
-                    () {
-                      AppLog.instance.trace(
-                        "lib/services/download_service.dart::DownloadService._preview.closure#1.read.closure#4",
-                      );
-                      return ledger.settleForDownload(candidate);
-                    },
-                    control: control,
-                    cancelled: cancelled,
-                    checkpoint: checkpoint,
-                  );
-                  balances[candidate] = (await readRequests(
-                    client,
-                    settings,
-                    () {
-                      AppLog.instance.trace(
-                        "lib/services/download_service.dart::DownloadService._preview.closure#1.read.closure#5",
-                      );
-                      return ledger.queryQuota(candidate);
-                    },
-                    control: control,
-                    cancelled: cancelled,
-                    checkpoint: checkpoint,
-                  )).remainingSeconds;
-                }
-                expected = balances[candidate]! - (reserved[candidate] ?? 0);
-                if (expected < seconds) {
-                  throw const XmlyException('insufficient_quota', '听时不足');
-                }
-              }
-              return DownloadBatchItem._(
-                _metadata(audio.track, selection.track),
-                seconds,
-                expected,
-                selection.taskId,
-                candidate,
-                null,
-                List.unmodifiable(attempted),
-              );
-            }
-
-            final prepared = await _retry(
-              settings,
-              () {
-                AppLog.instance.trace(
-                  'lib/services/download_service.dart::DownloadService._preview.closure#1.closure#1',
-                );
-                return candidate == 'anonymous'
-                    ? read(anonymous)
-                    : _previewAccount(
-                        candidate,
-                        read,
-                        control,
-                        cancelled: cancelled,
-                        checkpoint: checkpoint,
-                      );
-              },
-              control: control,
-              cancelled: cancelled,
-              checkpoint: checkpoint,
-            );
-            item = prepared;
-            reserved[candidate] = (reserved[candidate] ?? 0) + prepared.seconds;
-            break;
-          } catch (error, stack) {
-            if (error is DownloadStopped) rethrow;
-            failure = error;
-            failureStack = stack;
-            if (!_requestFailure(error)) break;
-          }
-        }
-        if (control == null && item == null && failure != null) {
-          final expected = _expected(failure);
-          if (!expected) AppLog.instance.requestUploadPrompt();
-          if (!AppLog.instance.errorWasRecorded(failure)) {
-            AppLog.instance.write(
-              expected ? AppLogLevel.warning : AppLogLevel.error,
-              'download',
-              '准备任务失败',
-              data: {
-                'trackId': selection.track.id,
-                'accountIdentity': selectionIdentity,
-              },
-              error: failure,
-              stackTrace: failureStack,
-              promptUser: !expected,
-              localOnly:
-                  failure is XmlyException && failure.code == 'paid_content',
-            );
-          }
-        }
-        items.add(
-          item ??
-              DownloadBatchItem._(
-                selection.track,
-                0,
-                null,
-                selection.taskId,
-                selectionIdentity,
-                _message(failure ?? const DownloadStopped()),
-                List.unmodifiable(attempted),
-                failure,
-                failureStack,
-              ),
-        );
-      }
-      return DownloadBatch._(
-        accountIdentity: identity,
-        rootDirectory: absoluteFilePath(root),
-        settings: settings,
-        items: List.unmodifiable(items),
-        balance: balances.length == 1 ? balances.values.single : null,
-        createdAt: DateTime.now(),
-        owner: this,
-        album: album,
-      );
-    });
-  }
-
-  String _selectionIdentity(String requested, String? taskId) {
-    AppLog.instance.trace(
-      "lib/services/download_service.dart::DownloadService._selectionIdentity",
+      "lib/services/download_service.dart::DownloadService._batch",
     );
 
-    if (taskId == null) return requested;
-    final existing = task(taskId);
-    if (_hasDebit(existing.accountIdentity, taskId, existing.track.id) &&
-        existing.accountIdentity != requested) {
-      throw const XmlyException(
-        'original_account_required',
-        '原任务含已确认或未知的扣时，请选择原账号继续；账号已移除时请先恢复登录',
-      );
-    }
-    // Without a receipt-bound authorization, reuse the task identity while
-    // honoring the account explicitly chosen for this new request.
-    return requested;
+    return DownloadBatch._(
+      accountIdentity: identity,
+      rootDirectory: absoluteFilePath(root),
+      settings: settings,
+      items: List.unmodifiable([
+        for (final selection in selected)
+          DownloadBatchItem._(selection.track, selection.taskId, identity),
+      ]),
+      createdAt: DateTime.now(),
+      owner: this,
+      album: album,
+    );
   }
 
   Future<T> _previewAccount<T>(
@@ -1555,46 +1253,43 @@ class DownloadService {
       entered = true;
       return read(client);
     });
-    admission.then(
-      (value) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._previewAccount.closure#2",
-        );
+    unawaited(
+      admission.then(
+        (value) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._previewAccount.closure#2",
+          );
 
-        if (!result.isCompleted) result.complete(value);
-      },
-      onError: (Object error, StackTrace stack) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._previewAccount.closure#3",
-        );
+          if (!result.isCompleted) result.complete(value);
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._previewAccount.closure#3",
+          );
 
-        if (!result.isCompleted) result.completeError(error, stack);
-      },
+          if (!result.isCompleted) result.completeError(error, stack);
+        },
+      ),
     );
-    cancelled.then((_) {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._previewAccount.closure#4",
-      );
-
-      if (!entered && !result.isCompleted)
-        result.completeError(const DownloadStopped());
-    });
+    unawaited(
+      cancelled.then((_) {
+        AppLog.instance.trace(
+          "lib/services/download_service.dart::DownloadService._previewAccount.closure#4",
+        );
+        if (!entered && !result.isCompleted)
+          result.completeError(const DownloadStopped());
+      }),
+    );
     return result.future;
   }
 
-  List<String> _candidates(
-    String identity,
-    Map settings, {
-    String? taskId,
-    String? trackId,
-  }) {
+  List<String> _candidates(String identity, Map settings) {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService._candidates",
     );
 
     if ((settings['download'] as Map?)?['polling'] == false ||
-        identity == 'anonymous' ||
-        _hasDebit(identity, taskId, trackId))
+        identity == 'anonymous')
       return [identity];
     return [
       identity,
@@ -1605,27 +1300,6 @@ class DownloadService {
         return id != identity;
       }),
     ];
-  }
-
-  bool _hasDebit(String identity, String? taskId, String? trackId) {
-    AppLog.instance.trace(
-      "lib/services/download_service.dart::DownloadService._hasDebit",
-    );
-
-    if (identity == 'anonymous' || taskId == null) return false;
-    return ledger.receipts(identity).any((r) {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._hasDebit.closure#1",
-      );
-      return r.taskId == taskId &&
-          r.trackId == trackId &&
-          !r.historical &&
-          const {
-            DebitState.confirmed,
-            DebitState.submitting,
-            DebitState.uncertain,
-          }.contains(r.state);
-    });
   }
 
   static bool _requestFailure(Object error) {
@@ -1645,7 +1319,6 @@ class DownloadService {
               'login_expired',
               'insufficient_quota',
               'rejected',
-              'usage_uncertain',
               'permission_denied',
               'paid_content',
               'forbidden',
@@ -1656,13 +1329,12 @@ class DownloadService {
 
   Future<void> enqueue(
     DownloadBatch batch, {
-    required bool confirmed,
     Future<void> Function(List<DownloadTask> tasks)? beforeStart,
   }) {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService.enqueue",
     );
-    return _enqueue(batch, confirmed: confirmed, beforeStart: beforeStart);
+    return _enqueue(batch, beforeStart: beforeStart);
   }
 
   Future<void> enqueueAutomatic(
@@ -1672,12 +1344,11 @@ class DownloadService {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService.enqueueAutomatic",
     );
-    return _enqueue(batch, confirmed: true, allowed: allowed);
+    return _enqueue(batch, allowed: allowed);
   }
 
   Future<void> _enqueue(
     DownloadBatch batch, {
-    required bool confirmed,
     Future<void> Function(List<DownloadTask> tasks)? beforeStart,
     bool Function()? allowed,
   }) async {
@@ -1695,7 +1366,6 @@ class DownloadService {
         data: {
           'accountIdentity': batch.accountIdentity,
           'rootDirectory': batch.rootDirectory,
-          'confirmed': confirmed,
           'albumId': batch.albumId,
           'albumPage': batch.album?.page,
           'albumTotalCount': batch.albumTotalCount,
@@ -1716,8 +1386,7 @@ class DownloadService {
     _ensureOpen();
     await _requireMediaTools(settings: batch.settings);
     if (!identical(batch.owner, this))
-      throw const XmlyException('batch_invalid', '下载确认已失效');
-    if (!confirmed) return;
+      throw const XmlyException('batch_invalid', '下载请求已失效');
     await _checkRoot(batch.rootDirectory, batch.settings);
     _option(batch.settings, 'parallelism', 3, 1, 6);
     await _reconcileOutputs(
@@ -1741,7 +1410,7 @@ class DownloadService {
         if (generation != _queueGeneration) throw const DownloadStopped();
         if (allowed != null && !allowed()) throw const DownloadStopped();
         if (batch._enqueued) {
-          throw const XmlyException('batch_invalid', '下载确认已使用，请重新选择下载');
+          throw const XmlyException('batch_invalid', '下载请求已使用，请重新选择下载');
         }
         final requestedAlbum = batch.album;
         if (requestedAlbum != null) {
@@ -1771,18 +1440,7 @@ class DownloadService {
               }))
             continue;
           if (item.taskId == null) {
-            if (_duplicate(item.accountIdentity, item.track.id, source: next) ||
-                next.values.any((existing) {
-                  AppLog.instance.trace(
-                    "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#2",
-                  );
-                  return existing.track.id == item.track.id &&
-                      _hasDebit(
-                        existing.accountIdentity,
-                        existing.id,
-                        existing.track.id,
-                      );
-                })) {
+            if (_duplicate(item.accountIdentity, item.track.id, source: next)) {
               continue;
             }
             final id = const Uuid().v4();
@@ -1793,18 +1451,6 @@ class DownloadService {
               rootDirectory: absoluteFilePath(batch.rootDirectory),
               settings: _taskSettings(batch.settings, item.track),
               createdAt: DateTime.now(),
-              costSeconds: item.seconds,
-              expectedBalance: item.expectedBalance,
-              userConfirmed: true,
-              attemptedAccounts: item.attemptedAccounts,
-              needsConfirmation: item.error != null,
-              state: item.error == null
-                  ? DownloadState.queued
-                  : DownloadState.failed,
-              error: item.error,
-              errorCode: item._failure is XmlyException
-                  ? item._failure.code
-                  : null,
             );
             next[id] = created;
             admitted.add(created);
@@ -1812,42 +1458,18 @@ class DownloadService {
             final existing = task(item.taskId!);
             if (_workers.containsKey(existing.id) ||
                 existing.state == DownloadState.completed ||
-                _hasDebit(
-                      existing.accountIdentity,
-                      existing.id,
-                      existing.track.id,
-                    ) &&
-                    existing.accountIdentity != item.accountIdentity ||
                 existing.track.id != item.track.id) {
-              throw const XmlyException('task_busy', '下载任务已变化，请重新确认');
+              throw const XmlyException('task_busy', '下载任务已变化，请重新选择');
             }
             final resumed = existing.copyWith(
               outputMissing: false,
               outputDeleted: false,
               warning: existing.outputDeleted ? null : existing.warning,
               track: item.track,
-              settings: {
-                for (final entry in existing.settings.entries)
-                  if (entry.key != 'billingPreviewPending')
-                    entry.key: entry.value,
-                if (batch.settings['billingPreviewPending'] == true)
-                  'billingPreviewPending': true,
-              },
-              state: item.error == null
-                  ? DownloadState.queued
-                  : DownloadState.failed,
+              state: DownloadState.queued,
               accountIdentity: item.accountIdentity,
-              costSeconds: item.seconds,
-              expectedBalance: item.expectedBalance,
-              userConfirmed: true,
-              needsConfirmation: item.error != null,
-              attemptedAccounts: item.attemptedAccounts,
-              error: item.error,
-              errorCode: item._failure is XmlyException
-                  ? item._failure.code
-                  : null,
-              retryAt: null,
-              retryCount: 0,
+              error: null,
+              errorCode: null,
             );
             next[existing.id] = resumed;
             admitted.add(resumed);
@@ -1864,13 +1486,13 @@ class DownloadService {
                 ...?_albums[album.id]?.taskIds,
                 ...admitted.map((item) {
                   AppLog.instance.trace(
-                    "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#3",
+                    "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#2",
                   );
                   return item.id;
                 }),
               }.where((id) {
                 AppLog.instance.trace(
-                  "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#4",
+                  "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#3",
                 );
                 return next.containsKey(id) &&
                     next[id]!.state != DownloadState.cancelled;
@@ -1880,28 +1502,33 @@ class DownloadService {
         }
         await _retry(batch.settings, () {
           AppLog.instance.trace(
-            'lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#5',
+            'lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#4',
           );
           return storage.transaction((state) {
             AppLog.instance.trace(
-              "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#5.closure#1",
+              "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#4.closure#1",
             );
 
             if (generation != _queueGeneration) throw const DownloadStopped();
             if (allowed != null && !allowed()) throw const DownloadStopped();
             state['downloads'] = next.values.map((item) {
               AppLog.instance.trace(
-                "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#5.closure#1.closure#1",
+                "lib/services/download_service.dart::DownloadService._enqueue.persist.closure#1.closure#4.closure#1.closure#1",
               );
               return item.toJson();
             }).toList();
             state['downloadAlbums'] = [
               for (final job in _albums.values)
-                if (job.id != album?.id) job.toJson(),
+                if (job.id != album?.id &&
+                    job.state != 'completed' &&
+                    job.state != 'cancelled')
+                  job.toJson(),
               if (album != null) album.toJson(),
             ];
           });
         });
+        _indexPersistedTasks(next.keys);
+        _retireAlbums();
         batch._enqueued = true;
         if (allowed != null) {
           for (final task in admitted) {
@@ -2189,7 +1816,6 @@ class DownloadService {
                   _tasks[id] = item.copyWith(
                     state: DownloadState.paused,
                     bytesPerSecond: 0,
-                    retryAt: null,
                     processingFailed:
                         item.processingFailed ||
                         item.state == DownloadState.processing,
@@ -2215,7 +1841,7 @@ class DownloadService {
             AppLog.instance.write(
               AppLogLevel.info,
               'download',
-              '任务记录已删除，文件和扣时记录保留',
+              '任务记录已删除，文件和下载记录保留',
               data: {
                 'taskIds': targets.toList(),
                 'albumJobIds': stoppedAlbums.toList(),
@@ -2235,7 +1861,6 @@ class DownloadService {
             stopped[id] = item.copyWith(
               state: state,
               bytesPerSecond: 0,
-              retryAt: null,
               processingFailed:
                   item.processingFailed ||
                   item.state == DownloadState.processing,
@@ -2301,7 +1926,6 @@ class DownloadService {
       state: DownloadState.failed,
       error: '下载文件已删除或丢失，请重试获取',
       bytesPerSecond: 0,
-      retryAt: null,
       processingFailed: false,
       outputMissing: true,
       outputDeleted: false,
@@ -2316,16 +1940,11 @@ class DownloadService {
       AppLog.instance.trace(
         "lib/services/download_service.dart::DownloadService._missingTask.closure#1",
       );
-      return item.track.id == trackId &&
-          !item.active &&
-          (item.outputMissing ||
-              item.state != DownloadState.completed &&
-                  _hasDebit(item.accountIdentity, item.id, trackId));
+      return item.track.id == trackId && !item.active && item.outputMissing;
     }).firstOrNull;
   }
 
   /// Called only after a user-authorized file deletion succeeds.
-  /// Keep the original task/account/receipt so retry cannot charge a new task.
   Future<void> markAudioDeleted(String id, {String? expectedPath}) async {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService.markAudioDeleted",
@@ -2349,12 +1968,8 @@ class DownloadService {
               error: null,
               warning: '音频已主动删除，可重新下载',
               bytesPerSecond: 0,
-              retryAt: null,
               processingFailed: false,
               outputMissing: true,
-              outputDeleted: true,
-              userConfirmed: false,
-              needsConfirmation: true,
             )
           : item;
     });
@@ -2449,10 +2064,6 @@ class DownloadService {
     if (isActive != null && !isActive()) throw const DownloadStopped();
     final item = task(id);
     if (item.state == DownloadState.completed || item.active) return;
-    if (!item.processingFailed &&
-        (item.needsConfirmation || !item.userConfirmed)) {
-      throw const XmlyException('confirmation_required', '请重新确认本次听时和余额');
-    }
     await _change(id, (item) {
       AppLog.instance.trace(
         "lib/services/download_service.dart::DownloadService._resume.closure#1",
@@ -2466,8 +2077,6 @@ class DownloadService {
         outputDeleted: false,
         state: DownloadState.queued,
         error: null,
-        retryAt: null,
-        retryCount: 0,
         attemptedAccounts: const [],
       );
     });
@@ -2534,6 +2143,7 @@ class DownloadService {
         return value.copyWith(processingFailed: false);
       });
       _freshResolves.add(id);
+      _billed.remove(id);
     }
     await resume(id);
   }
@@ -2638,7 +2248,6 @@ class DownloadService {
         receivedBytes: 0,
         totalBytes: null,
         bytesPerSecond: 0,
-        retryAt: null,
         finalPath: null,
       );
     });
@@ -2708,7 +2317,6 @@ class DownloadService {
           next[item.id] = item.copyWith(
             state: DownloadState.paused,
             bytesPerSecond: 0,
-            retryAt: null,
             processingFailed:
                 item.processingFailed || item.state == DownloadState.processing,
           );
@@ -2772,43 +2380,43 @@ class DownloadService {
             })
             .toList(),
       );
-      for (final item in tasks.where((item) {
+      await _updates.synchronized(() async {
         AppLog.instance.trace(
           "lib/services/download_service.dart::DownloadService.resumeAll.closure#1.closure#3",
         );
-        return item.state == DownloadState.paused &&
-            (item.processingFailed ||
-                item.userConfirmed && !item.needsConfirmation);
-      })) {
-        _automaticGuards.remove(item.id);
-        await _change(item.id, (value) {
-          AppLog.instance.trace(
-            "lib/services/download_service.dart::DownloadService.resumeAll.closure#1.closure#4",
-          );
-          return value.copyWith(
+        final next = Map<String, DownloadTask>.from(_tasks);
+        final resumed = <DownloadTask>[];
+        for (final item in _tasks.values) {
+          if (item.state != DownloadState.paused) continue;
+          final value = item.copyWith(
             outputMissing: false,
             outputDeleted: false,
             state: DownloadState.queued,
             error: null,
-            retryAt: null,
-            retryCount: 0,
             attemptedAccounts: const [],
           );
-        });
-      }
-      _suspended = false;
-      for (final job in _albums.values) {
-        if (job.state == 'paused') {
-          _albumRechecks.add(job.id);
-          job.state = 'running';
+          next[item.id] = value;
+          resumed.add(value);
         }
-      }
-      await _updates.synchronized(() {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService.resumeAll.closure#1.closure#5",
-        );
-        return _save(_tasks);
+        final jobs = [
+          for (final job in _albums.values)
+            if (job.state == 'paused')
+              DownloadAlbumJob.fromJson(job.toJson())..state = 'running'
+            else
+              job,
+        ];
+        await _save(next, albums: jobs);
+        for (final item in resumed) {
+          _automaticGuards.remove(item.id);
+          _state(item, previous: _tasks[item.id]);
+          _tasks[item.id] = item;
+        }
+        for (final job in jobs) {
+          if (_albums[job.id]?.state == 'paused') _albumRechecks.add(job.id);
+          _albums[job.id] = job;
+        }
       });
+      _suspended = false;
       _pump();
     });
   }
@@ -2904,7 +2512,7 @@ class DownloadService {
             totalBytes: total,
             bytesPerSecond: rate,
           );
-          _notify();
+          _notifyProgress();
         },
         () {
           AppLog.instance.trace(
@@ -2965,7 +2573,6 @@ class DownloadService {
         "lib/services/download_service.dart::DownloadService._run.closure#1",
       );
 
-      var quoteRefreshes = 0;
       try {
         if (!(_automaticGuards[id]?.call() ?? true))
           throw const DownloadStopped();
@@ -3003,7 +2610,6 @@ class DownloadService {
                     );
                     return item.copyWith(
                       state: DownloadState.downloading,
-                      retryAt: null,
                       error: null,
                     );
                   });
@@ -3037,18 +2643,11 @@ class DownloadService {
                   processingFailed: false,
                   outputMissing: false,
                   outputDeleted: false,
-                  retryAt: null,
                 );
               });
             });
             return;
           } catch (error, stack) {
-            if (error is DownloadStopped) rethrow;
-            if (error is XmlyException &&
-                error.code == 'confirmation_changed' &&
-                task(id).userConfirmed &&
-                quoteRefreshes++ == 0)
-              continue;
             try {
               if (await _rotate(id, error, control)) continue;
             } on DownloadStopped {
@@ -3079,13 +2678,6 @@ class DownloadService {
         _failure(task(id), cause, normalized ? control._failureStack! : stack);
         final reason = _message(error);
         try {
-          final changed =
-              error is XmlyException &&
-              const {
-                'confirmation_changed',
-                'confirmation_required',
-              }.contains(error.code) &&
-              !task(id).userConfirmed;
           await _change(id, (item) {
             AppLog.instance.trace(
               "lib/services/download_service.dart::DownloadService._run.closure#1.closure#3",
@@ -3094,17 +2686,13 @@ class DownloadService {
                     item.state == DownloadState.paused
                 ? item
                 : item.copyWith(
-                    state: changed
-                        ? DownloadState.awaitingDebit
-                        : DownloadState.failed,
-                    needsConfirmation: changed,
+                    state: DownloadState.failed,
                     error: reason,
                     errorCode: cause is XmlyException ? cause.code : null,
                     bytesPerSecond: 0,
                     processingFailed:
                         item.processingFailed ||
                         item.state == DownloadState.processing,
-                    retryAt: null,
                   );
           });
         } catch (cleanupError, cleanupStack) {
@@ -3142,22 +2730,16 @@ class DownloadService {
     );
 
     final current = task(id);
-    if (!_requestFailure(error) ||
-        current.processingFailed ||
-        _hasDebit(current.accountIdentity, id, current.track.id))
-      return false;
+    if (!_requestFailure(error) || current.processingFailed) return false;
     final attempted = {...current.attemptedAccounts, current.accountIdentity};
     for (final identity
-        in _candidates(
-          current.accountIdentity,
-          current.settings,
-          taskId: id,
-          trackId: current.track.id,
-        ).where((id) {
+        in _candidates(current.accountIdentity, current.settings).where((
+          value,
+        ) {
           AppLog.instance.trace(
             "lib/services/download_service.dart::DownloadService._rotate.closure#1",
           );
-          return !attempted.contains(id);
+          return !attempted.contains(value);
         })) {
       await control.checkpoint();
       attempted.add(identity);
@@ -3167,21 +2749,6 @@ class DownloadService {
         );
         return item.copyWith(attemptedAccounts: attempted.toList());
       });
-      final batch = await _preview(
-        identity,
-        current.rootDirectory,
-        {
-          ...current.settings,
-          'download': {
-            ...(current.settings['download'] as Map? ?? const {}),
-            'polling': false,
-          },
-        },
-        [(track: current.track, taskId: null)],
-        control: control,
-      );
-      final candidate = batch.items.single;
-      if (candidate.error != null) continue;
       await control.checkpoint();
       await _change(id, (item) {
         AppLog.instance.trace(
@@ -3189,14 +2756,12 @@ class DownloadService {
         );
         return item.copyWith(
           accountIdentity: identity,
-          track: candidate.track,
-          costSeconds: candidate.seconds,
-          expectedBalance: candidate.expectedBalance,
           state: DownloadState.queued,
           receivedBytes: 0,
           totalBytes: null,
           bytesPerSecond: 0,
           error: null,
+          errorCode: null,
         );
       });
       return true;
@@ -3225,30 +2790,34 @@ class DownloadService {
           await _checkRoot(task(id).rootDirectory, task(id).settings);
           return _admit(id, control);
         });
-    admission.then(
-      (audio) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#2",
-        );
+    unawaited(
+      admission.then(
+        (audio) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#2",
+          );
 
-        if (!result.isCompleted) result.complete(audio);
-      },
-      onError: (Object error, StackTrace stack) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#3",
-        );
+          if (!result.isCompleted) result.complete(audio);
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#3",
+          );
 
-        if (!result.isCompleted) result.completeError(error, stack);
-      },
+          if (!result.isCompleted) result.completeError(error, stack);
+        },
+      ),
     );
-    control.stopped.then((_) {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#4",
-      );
+    unawaited(
+      control.stopped.then((_) {
+        AppLog.instance.trace(
+          "lib/services/download_service.dart::DownloadService._orderedAdmission.closure#4",
+        );
 
-      if (!entered && !result.isCompleted)
-        result.completeError(const DownloadStopped());
-    });
+        if (!entered && !result.isCompleted)
+          result.completeError(const DownloadStopped());
+      }),
+    );
     return result.future;
   }
 
@@ -3257,246 +2826,93 @@ class DownloadService {
       "lib/services/download_service.dart::DownloadService._admit",
     );
 
-    var current = task(id);
-    if (current.settings['billingPreviewPending'] == true) {
-      if (_hasDebit(current.accountIdentity, id, current.track.id) &&
-          _receipt(current.accountIdentity, id, current.track.id) == null) {
-        throw const XmlyException('usage_uncertain', '听时暂时无法确认，正在自动核对，请稍后再试');
-      }
-      // Manual batches defer the existing fee/account preview until execution.
-      final batch = await _preview(
-        current.accountIdentity,
-        current.rootDirectory,
-        current.settings,
-        [(track: current.track, taskId: id)],
-        control: control,
-      );
-      final prepared = batch.items.single;
-      await control.checkpoint();
-      if (prepared.error != null) {
-        final normalized = _DownloadUnavailable(prepared.error!);
-        final failure = prepared._failure;
-        if (failure != null) {
-          control._normalizedFailure = normalized;
-          control._failureCause = failure;
-          control._failureStack = prepared._failureStack;
-          AppLog.instance.linkError(normalized, failure);
-        }
-        throw normalized;
-      }
-      final settings = Map<String, dynamic>.from(current.settings)
-        ..remove('billingPreviewPending');
-      await _change(id, (item) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._admit.closure#1",
-        );
-        return item.copyWith(
-          accountIdentity: prepared.accountIdentity,
-          track: prepared.track,
-          costSeconds: prepared.seconds,
-          expectedBalance: prepared.expectedBalance,
-          attemptedAccounts: prepared.attemptedAccounts,
-          settings: settings,
-        );
-      });
-      current = task(id);
-    }
+    final current = task(id);
     Future<ResolvedAudio> authorize(XmlyClient client) async {
       AppLog.instance.trace(
         "lib/services/download_service.dart::DownloadService._admit.authorize",
       );
 
       await control.checkpoint();
-      if (current.accountIdentity != 'anonymous' &&
-          ledger.isBlocked(current.accountIdentity)) {
-        await readRequests(client, current.settings, () {
+      final quality =
+          (current.settings['download'] as Map?)?['quality'] as String?;
+      final fresh = _freshResolves.remove(id);
+      final audio = await readRequests<ResolvedAudio>(
+        client,
+        current.settings,
+        () {
           AppLog.instance.trace(
             "lib/services/download_service.dart::DownloadService._admit.authorize.closure#1",
           );
-          return ledger.settleForDownload(current.accountIdentity);
-        }, control: control);
-      }
-      final previous = _receipt(current.accountIdentity, id, current.track.id);
-      final fresh = _freshResolves.contains(id);
-      final quality =
-          (current.settings['download'] as Map?)?['quality'] as String?;
-      final cached = previous == null || fresh
-          ? null
-          : await readRequests(client, current.settings, () {
-              AppLog.instance.trace(
-                "lib/services/download_service.dart::DownloadService._admit.authorize.closure#2",
-              );
-              return client.cachedPrepaidAudio(
-                current.track.id,
-                quality: quality,
-              );
-            }, control: control);
-      await control.checkpoint();
-      int? expectedBalance = current.expectedBalance;
-      if (cached == null && current.accountIdentity != 'anonymous') {
-        final claimed = await readRequests(client, current.settings, () async {
-          AppLog.instance.trace(
-            "lib/services/download_service.dart::DownloadService._admit.authorize.closure#3",
+          return client.resolve(
+            current.track.id,
+            quality: quality,
+            force: fresh,
+            preferCached: !fresh,
           );
-          return await beforeAdmission?.call(current.accountIdentity, client);
-        }, control: control);
-        if (claimed != null && claimed > 0) {
-          await _updates.synchronized(() async {
-            AppLog.instance.trace(
-              "lib/services/download_service.dart::DownloadService._admit.authorize.closure#4",
-            );
-
-            final next = Map<String, DownloadTask>.from(_tasks);
-            final balances = <String, int>{};
-            for (final item in next.values.toList()) {
-              if (item.accountIdentity == current.accountIdentity &&
-                  item.expectedBalance != null &&
-                  item.state != DownloadState.completed &&
-                  !_hasDebit(item.accountIdentity, item.id, item.track.id)) {
-                balances[item.id] = item.expectedBalance! + claimed;
-                next[item.id] = item.copyWith(
-                  expectedBalance: balances[item.id],
-                );
-              }
-            }
-            await _save(next);
-            for (final entry in balances.entries) {
-              _tasks[entry.key] = task(entry.key)
-                  .copyWith(expectedBalance: entry.value);
-            }
-          });
-          expectedBalance = task(id).expectedBalance;
-        }
-        await control.checkpoint();
-      }
-      final audio =
-          cached ??
-          await readRequests<ResolvedAudio>(client, current.settings, () {
-            AppLog.instance.trace(
-              "lib/services/download_service.dart::DownloadService._admit.authorize.closure#5",
-            );
-            return client.resolve(
-              current.track.id,
-              quality: quality,
-              force: fresh,
-              preferCached: previous == null && !fresh,
-            );
-          }, control: control);
-      _freshResolves.remove(id);
+        },
+        control: control,
+      );
       _identity(audio, current.accountIdentity, current.track.id);
       await control.checkpoint();
-      final reward = _reward(audio);
-      if (previous == null && current.userConfirmed) {
-        // The start action authorizes this selected track and configured account
-        // policy; revalidate a stale quote, never replay an uncertain debit.
-        final seconds = reward ? _fee(audio.track) : 0;
-        expectedBalance = seconds == 0
-            ? null
-            : (await readRequests(client, current.settings, () {
-                AppLog.instance.trace(
-                  "lib/services/download_service.dart::DownloadService._admit.authorize.closure#6",
-                );
-                return ledger.queryQuota(current.accountIdentity);
-              }, control: control)).remainingSeconds;
+      if (_reward(audio) && _billed.add(id)) {
+        await ledger.debitDownload(
+          identity: current.accountIdentity,
+          duration: Duration(
+            milliseconds: (audio.track.duration * 1000).round(),
+          ),
+        );
         await control.checkpoint();
-        await _change(id, (item) {
-          AppLog.instance.trace(
-            "lib/services/download_service.dart::DownloadService._admit.authorize.closure#7",
-          );
-          return item.copyWith(
-            costSeconds: seconds,
-            expectedBalance: expectedBalance,
-            needsConfirmation: false,
-          );
-        });
-        current = task(id);
       }
       await _change(id, (item) {
         AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._admit.authorize.closure#8",
+          "lib/services/download_service.dart::DownloadService._admit.authorize.closure#2",
         );
         return item.copyWith(
-          state: DownloadState.awaitingDebit,
           track: _metadata(audio.track, item.track),
           actualQuality: audio.actualQuality,
         );
       });
-      await control.checkpoint();
-      if (reward) {
-        final receipt =
-            previous ??
-            await readRequests(client, current.settings, () {
-              AppLog.instance.trace(
-                "lib/services/download_service.dart::DownloadService._admit.authorize.closure#9",
-              );
-              return ledger.prepay(
-                identity: current.accountIdentity,
-                taskId: id,
-                audio: audio,
-                userConfirmed: current.userConfirmed,
-                expectedSeconds: current.costSeconds,
-                expectedBalance: expectedBalance,
-                wait: control.wait,
-              );
-            }, control: control);
-        if (receipt == null ||
-            receipt.state != DebitState.confirmed ||
-            receipt.historical ||
-            receipt.accountIdentity != current.accountIdentity ||
-            receipt.taskId != id ||
-            receipt.trackId != current.track.id) {
-          throw const XmlyException('receipt_required', '听时尚未确认，下载未开始');
-        }
-        await _change(id, (item) {
-          AppLog.instance.trace(
-            "lib/services/download_service.dart::DownloadService._admit.authorize.closure#10",
-          );
-          return item.copyWith(receiptOperationId: receipt.operationId);
-        });
-      }
-      // Retain this pre-debit URL even when the debit consumes the last second.
       return audio;
     }
 
     if (current.accountIdentity == 'anonymous') return authorize(anonymous);
-    // A queued account change can own the mutex and call pauseAll(). Abandon only
-    // not-yet-entered admissions; an actual debit must always finish its journal.
     var entered = false;
     final result = Completer<ResolvedAudio>();
     final admission = accounts.runWithAccount(current.accountIdentity, (
       client,
     ) async {
       AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._admit.closure#2",
+        "lib/services/download_service.dart::DownloadService._admit.closure#1",
       );
 
       entered = true;
       return authorize(client);
     });
-    admission.then(
-      (audio) {
-        AppLog.instance.trace(
-          "lib/services/download_service.dart::DownloadService._admit.closure#3",
-        );
-
-        if (!result.isCompleted) result.complete(audio);
-      },
-      onError: (Object error, StackTrace stack) {
+    unawaited(
+      admission.then(
+        (audio) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._admit.closure#2",
+          );
+          if (!result.isCompleted) result.complete(audio);
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/download_service.dart::DownloadService._admit.closure#3",
+          );
+          if (!result.isCompleted) result.completeError(error, stack);
+        },
+      ),
+    );
+    unawaited(
+      control._stopped.future.then((_) {
         AppLog.instance.trace(
           "lib/services/download_service.dart::DownloadService._admit.closure#4",
         );
-
-        if (!result.isCompleted) result.completeError(error, stack);
-      },
+        if (!entered && !result.isCompleted)
+          result.completeError(const DownloadStopped());
+      }),
     );
-    control._stopped.future.then((_) {
-      AppLog.instance.trace(
-        "lib/services/download_service.dart::DownloadService._admit.closure#5",
-      );
-
-      if (!entered && !result.isCompleted)
-        result.completeError(const DownloadStopped());
-    });
     return result.future;
   }
 
@@ -3509,12 +2925,23 @@ class DownloadService {
         "lib/services/download_service.dart::DownloadService._change.closure#1",
       );
 
-      final next = Map<String, DownloadTask>.from(_tasks);
       final previous = task(id);
-      next[id] = change(previous);
-      await _save(next);
-      _state(next[id]!, previous: previous);
-      _tasks[id] = next[id]!;
+      final next = change(previous);
+      if (identical(next, previous)) return;
+      final index = _persistedIndices[id]!;
+      await _retry(storage.state['settings'] as Map, () {
+        AppLog.instance.trace(
+          'lib/services/download_service.dart::DownloadService._change.closure#1.closure#1',
+        );
+        return storage.transaction((state) {
+          AppLog.instance.trace(
+            'lib/services/download_service.dart::DownloadService._change.closure#1.closure#1.closure#1',
+          );
+          (state['downloads'] as List)[index] = next.toJson();
+        });
+      });
+      _state(next, previous: previous);
+      _tasks[id] = next;
       _notify();
     });
   }
@@ -3524,11 +2951,11 @@ class DownloadService {
     List<DownloadTask> removedTasks = const [],
     bool cancelPending = false,
     Iterable<DownloadAlbumJob>? albums,
-  }) {
+  }) async {
     AppLog.instance.trace(
       "lib/services/download_service.dart::DownloadService._save",
     );
-    return _retry(storage.state['settings'] as Map, () {
+    await _retry(storage.state['settings'] as Map, () {
       AppLog.instance.trace(
         'lib/services/download_service.dart::DownloadService._save.closure#1',
       );
@@ -3543,12 +2970,11 @@ class DownloadService {
           );
           return item.toJson();
         }).toList();
-        state['downloadAlbums'] = (albums ?? _albums.values).map((job) {
-          AppLog.instance.trace(
-            "lib/services/download_service.dart::DownloadService._save.closure#1.closure#1.closure#2",
-          );
-          return job.toJson();
-        }).toList();
+        state['downloadAlbums'] = [
+          for (final job in albums ?? _albums.values)
+            if (job.state != 'completed' && job.state != 'cancelled')
+              job.toJson(),
+        ];
         if (removedTasks.isEmpty && !cancelPending) return;
         final subscriptions = (state['settings'] as Map)['autoDownloads'];
         if (subscriptions is! Map) return;
@@ -3574,13 +3000,40 @@ class DownloadService {
             }.toList();
             record['pending'] = pending.where((item) {
               AppLog.instance.trace(
-                "lib/services/download_service.dart::DownloadService._save.closure#1.closure#1.closure#3",
+                'lib/services/download_service.dart::DownloadService._save.closure#1.closure#1.closure#2',
               );
               return item is! Map || !retired.contains(item['id']);
             }).toList();
           }
         }
       });
+    });
+    _indexPersistedTasks(values.keys);
+    _retireAlbums();
+  }
+
+  void _indexPersistedTasks(Iterable<String> ids) {
+    AppLog.instance.trace(
+      'lib/services/download_service.dart::DownloadService._indexPersistedTasks',
+    );
+    _persistedIndices.clear();
+    var index = 0;
+    for (final id in ids) {
+      _persistedIndices[id] = index++;
+    }
+  }
+
+  void _retireAlbums() {
+    AppLog.instance.trace(
+      'lib/services/download_service.dart::DownloadService._retireAlbums',
+    );
+    _albums.removeWhere((id, job) {
+      AppLog.instance.trace(
+        'lib/services/download_service.dart::DownloadService._retireAlbums.closure#1',
+      );
+      if (job.state != 'completed' && job.state != 'cancelled') return false;
+      _albumRechecks.remove(id);
+      return true;
     });
   }
 
@@ -3598,29 +3051,10 @@ class DownloadService {
       );
       return item.track.id == trackId &&
           (item.state == DownloadState.completed ||
-              item.active &&
-                  _hasDebit(item.accountIdentity, item.id, trackId) ||
-              item.accountIdentity == identity &&
+              (item.accountIdentity == identity &&
                   item.deduplicates &&
-                  (item.active || !item.outputMissing));
+                  (item.active || !item.outputMissing)));
     });
-  }
-
-  DownloadReceipt? _receipt(String identity, String? taskId, String trackId) {
-    AppLog.instance.trace(
-      "lib/services/download_service.dart::DownloadService._receipt",
-    );
-
-    if (taskId == null || identity == 'anonymous') return null;
-    for (final receipt in ledger.receipts(identity)) {
-      if (receipt.taskId == taskId &&
-          receipt.accountIdentity == identity &&
-          receipt.trackId == trackId &&
-          receipt.state == DebitState.confirmed &&
-          !receipt.historical)
-        return receipt;
-    }
-    return null;
   }
 
   // A quota-based authorization may also return isAuthorized.
@@ -3630,19 +3064,6 @@ class DownloadService {
       "lib/services/download_service.dart::DownloadService._reward",
     );
     return audio.requiresReward;
-  }
-
-  static int _fee(Track track) {
-    AppLog.instance.trace(
-      "lib/services/download_service.dart::DownloadService._fee",
-    );
-
-    if (!track.duration.isFinite ||
-        track.duration <= 0 ||
-        track.duration > 2147483647) {
-      throw const XmlyException('invalid_duration', '本集时长无效，不能预扣听时');
-    }
-    return track.duration.ceil();
   }
 
   static void _identity(ResolvedAudio audio, String identity, String trackId) {
@@ -3764,12 +3185,14 @@ class DownloadService {
     if (externallyRetried) return action();
     final limit = _option(settings, 'retryLimit', 3, 0, 1000);
     var stopped = false;
-    cancelled?.then((_) {
-      AppLog.instance.trace(
-        'lib/services/download_service.dart::DownloadService._retry.closure#1',
-      );
-      stopped = true;
-    });
+    unawaited(
+      cancelled?.then((_) {
+        AppLog.instance.trace(
+          'lib/services/download_service.dart::DownloadService._retry.closure#1',
+        );
+        stopped = true;
+      }),
+    );
     Future<void> checked() async {
       AppLog.instance.trace(
         'lib/services/download_service.dart::DownloadService._retry.checked',
@@ -3818,10 +3241,6 @@ class DownloadService {
                   'permission_denied',
                   'paid_content',
                   'insufficient_quota',
-                  'confirmation_changed',
-                  'confirmation_required',
-                  'usage_uncertain',
-                  'receipt_required',
                   'task_busy',
                   'batch_invalid',
                 }.contains(cause.code))
@@ -3959,7 +3378,6 @@ class DownloadService {
 
     if (error is DownloadStopped) return true;
     if (error is MediaInputException) return true;
-    if (error is _DownloadUnavailable) return true;
     if (error is AccountException) {
       return const {
         'missing',
@@ -3970,16 +3388,11 @@ class DownloadService {
     }
     return error is XmlyException &&
         const {
-          'confirmation_changed',
-          'confirmation_required',
-          'usage_uncertain',
-          'receipt_required',
           'insufficient_quota',
           'content_removed',
           'paid_content',
           'login_required',
           'login_expired',
-          'original_account_required',
           'missing_account',
           'request_cancelled',
           'cache_paused',
@@ -4023,7 +3436,6 @@ class DownloadService {
       "lib/services/download_service.dart::DownloadService._message",
     );
 
-    if (error is _DownloadUnavailable) return error.message;
     // Never persist third-party messages (they can contain signed URLs/secrets).
     if (error is AccountException) {
       switch (error.code) {
@@ -4039,18 +3451,10 @@ class DownloadService {
       switch (error.code) {
         case 'paid_content':
           return '付费内容，不可播放';
-        case 'original_account_required':
-          return '原任务含已确认或未知的扣时，请先登录并选择原账号继续';
-        case 'confirmation_changed':
-        case 'confirmation_required':
-          return '听时或余额持续变化，本次下载已停止；任务和扣时记录保留，请稍后重试';
         case 'catalogue_changed':
-          return '专辑在刷新期间再次变化，已停止；已下载内容和扣时记录保留，请稍后继续';
+          return '专辑在刷新期间再次变化，已停止；已下载内容和任务记录保留，请稍后继续';
         case 'invalid_catalogue':
-          return '专辑分页、顺序或声音 ID 无效，已停止；已下载内容和扣时记录保留';
-        case 'usage_uncertain':
-        case 'receipt_required':
-          return '听时暂时无法确认，正在自动核对，请稍后再试';
+          return '专辑分页、顺序或声音 ID 无效，已停止；已下载内容和任务记录保留';
         case 'insufficient_quota':
           return '听时不足，请在官方 App 获取听时';
         case 'content_removed':
@@ -4085,12 +3489,12 @@ class DownloadService {
         case 'media_tool_missing':
         case 'media_tool':
           return Platform.isAndroid
-              ? '随附 Android FFmpeg/FFprobe 无法使用，请重新安装完整安装包；任务、源缓存及已确认的扣时结果保留'
+              ? '随附 Android FFmpeg/FFprobe 无法使用，请重新安装完整安装包；任务和源缓存保留'
               : '无法启动媒体工具，请检查路径';
         case 'media_probe':
           return '无法识别有效音轨或时长，源缓存已保留，请选择重新获取或其他格式';
         case 'media_incomplete':
-          return '音频时长明显短于标注时长，请重新获取音频；源缓存和已有扣时收据已保留';
+          return '音频时长明显短于标注时长，请重新获取音频；源缓存已保留';
         case 'media_hash':
         case 'media_validation':
           return '音频校验失败，源缓存已保留，请选择其他格式后重试';
@@ -4114,13 +3518,25 @@ class DownloadService {
         case 'source_missing':
           return '本地源音频缺失或损坏，请选择重新获取';
         case 'invalid_duration':
-          return '声音时长无效，不能预扣听时';
+          return '声音时长无效';
       }
     }
     if (error is FileSystemException) {
       return '文件保存失败，源缓存已保留，请检查目录权限或更换目录';
     }
-    return '下载失败，已保留任务及已确认的扣时结果';
+    return '下载失败，任务和已下载内容已保留';
+  }
+
+  void _notifyProgress() {
+    AppLog.instance.trace(
+      'lib/services/download_service.dart::DownloadService._notifyProgress',
+    );
+    _progressNotification ??= Timer(const Duration(milliseconds: 200), () {
+      AppLog.instance.trace(
+        'lib/services/download_service.dart::DownloadService._notifyProgress.closure#1',
+      );
+      _notify();
+    });
   }
 
   void _notify() {
@@ -4128,6 +3544,8 @@ class DownloadService {
       "lib/services/download_service.dart::DownloadService._notify",
     );
 
+    _progressNotification?.cancel();
+    _progressNotification = null;
     if (!_changes.isClosed) _changes.add(null);
   }
 

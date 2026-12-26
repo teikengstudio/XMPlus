@@ -58,8 +58,8 @@ class MediaProcessor {
 
   final String ffmpegPath, ffprobePath;
   final DownloadPaths _paths;
-  // ponytail: serialize final-name selection and commits within this process;
-  // the data-directory writer lock excludes a second application writer.
+  // Only final-name selection, existing-output validation and publication share
+  // this lock; conversion uses a private staging directory for each task.
   static final Lock _outputs = Lock();
   static const _limit = 2 * 1024 * 1024;
   static const _coverLimit = 5 * 1024 * 1024;
@@ -322,10 +322,7 @@ class MediaProcessor {
     if (expectedDuration > 0 &&
         expectedDuration - _duration(input) >
             math.max(5.0, expectedDuration * 0.05)) {
-      throw const XmlyException(
-        'media_incomplete',
-        '音频时长明显短于标注时长，请重新获取音频；已有扣时收据保留',
-      );
+      throw const XmlyException('media_incomplete', '音频时长明显短于标注时长，请重新获取音频');
     }
     final sourceAudio = _audio(input);
     final media = xmlyMap(task.settings['media']);
@@ -343,12 +340,15 @@ class MediaProcessor {
         ? _originalExtension(input)
         : format as String;
     final tagging = _boolean(tags, 'enabled', true);
-    final coverEnabled = tagging && _boolean(tags, 'cover', false);
+    final coverEnabled = _boolean(tags, 'cover', false);
     final originalFormats = '${xmlyMap(input['format'])['format_name']}'.split(
       ',',
     );
     final copyOriginal =
-        format == 'original' && !tagging && originalFormats.contains(extension);
+        format == 'original' &&
+        !tagging &&
+        !coverEnabled &&
+        originalFormats.contains(extension);
     final download = xmlyMap(task.settings['download']);
     final minimum = download['minimumFreeMiB'] ?? 512;
     if (minimum is! int) throw const XmlyException('invalid_space', '可用空间设置无效');
@@ -425,6 +425,7 @@ class MediaProcessor {
               'tags': tags,
               if (tagging) 'metadataEncoding': 1,
               if (tagging && extension == 'flac') 'flacMetadata': 1,
+              if (coverEnabled && !tagging) 'independentCover': 1,
               'source': sourceDigest,
             }),
           ),
@@ -434,15 +435,15 @@ class MediaProcessor {
         ? await _audioHash(source, checkpoint, details: input)
         : null;
     final warnings = <String>[];
-    return _withOutputLock(() async {
-      AppLog.instance.trace(
-        "lib/services/media_processor.dart::MediaProcessor._process.closure#1",
-      );
+    final conflict = download['conflict'] ?? 'skip';
+    if (!const {'skip', 'overwrite', 'number'}.contains(conflict))
+      throw const XmlyException('invalid_conflict', '同名文件处理方式无效');
 
+    Future<MediaResult?> existing() async {
+      AppLog.instance.trace(
+        "lib/services/media_processor.dart::MediaProcessor._process.existing",
+      );
       await checkpoint?.call();
-      final conflict = download['conflict'] ?? 'skip';
-      if (conflict is! String)
-        throw const XmlyException('invalid_conflict', '同名文件处理方式无效');
       // A numbered result from an earlier completion belongs to this task too.
       final prior = task.finalPath;
       if (conflict == 'skip') {
@@ -465,25 +466,30 @@ class MediaProcessor {
               probe: verified,
             );
         }
+        if (await FileSystemEntity.type(target, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          throw const XmlyException(
+            'destination_exists',
+            '同名文件无法验证，请选择覆盖或添加编号',
+          );
+        }
       }
-      final destination = await _paths.chooseDestination(
-        target,
-        conflict: conflict,
+      return null;
+    }
+
+    final previous = await _withOutputLock(existing, checkpoint);
+    if (previous != null) return previous;
+    return Future<MediaResult>.sync(() async {
+      AppLog.instance.trace(
+        "lib/services/media_processor.dart::MediaProcessor._process.closure#1",
       );
-      if (p.equals(source, absoluteFilePath(destination))) {
-        throw const XmlyException('invalid_commit', '源音频不能作为输出文件');
-      }
-      if (conflict == 'skip' &&
-          await FileSystemEntity.type(destination, followLinks: false) !=
-              FileSystemEntityType.notFound) {
-        throw const XmlyException('destination_exists', '同名文件无法验证，请选择覆盖或添加编号');
-      }
+      await checkpoint?.call();
       // Windows needs the root's verified temporary budget; keep POSIX's
       // existing destination-directory and same-volume policy unchanged.
       final temporary = await Directory(
         Platform.isWindows
             ? absoluteFilePath(task.rootDirectory)
-            : p.dirname(destination),
+            : p.dirname(target),
       ).createTemp(DownloadPaths.mediaTemporaryPrefix);
       try {
         final output = p.join(temporary.path, 'output.$extension');
@@ -742,34 +748,48 @@ class MediaProcessor {
           }),
           flush: true,
         );
-        await checkpoint?.call();
-        // No checkpoint after publication: a completed output is a success.
-        await _paths.commit(
-          output,
-          destination,
-          overwrite: conflict == 'overwrite',
-        );
-        try {
+        return await _withOutputLock(() async {
+          AppLog.instance.trace(
+            "lib/services/media_processor.dart::MediaProcessor._process.closure#1.closure#4",
+          );
+          final previous = await existing();
+          if (previous != null) return previous;
+          final destination = await _paths.chooseDestination(
+            target,
+            conflict: conflict as String,
+          );
+          if (p.equals(source, absoluteFilePath(destination))) {
+            throw const XmlyException('invalid_commit', '源音频不能作为输出文件');
+          }
+          await checkpoint?.call();
+          // No checkpoint after publication: a completed output is a success.
           await _paths.commit(
-            manifest.path,
-            '$destination${DownloadPaths.mediaManifestSuffix}',
-            overwrite: true,
+            output,
+            destination,
+            overwrite: conflict == 'overwrite',
           );
-        } catch (error, stack) {
-          AppLog.instance.write(
-            AppLogLevel.warning,
-            'media',
-            '保存校验记录失败',
-            error: error,
-            stackTrace: stack,
+          try {
+            await _paths.commit(
+              manifest.path,
+              '$destination${DownloadPaths.mediaManifestSuffix}',
+              overwrite: true,
+            );
+          } catch (error, stack) {
+            AppLog.instance.write(
+              AppLogLevel.warning,
+              'media',
+              '保存校验记录失败',
+              error: error,
+              stackTrace: stack,
+            );
+            warnings.add('校验记录保存失败，重试时不会自动跳过此文件');
+          }
+          return MediaResult(
+            path: destination,
+            warnings: warnings,
+            probe: outputProbe,
           );
-          warnings.add('校验记录保存失败，重试时不会自动跳过此文件');
-        }
-        return MediaResult(
-          path: destination,
-          warnings: warnings,
-          probe: outputProbe,
-        );
+        }, checkpoint);
       } finally {
         try {
           await temporary.delete(recursive: true);
@@ -783,7 +803,7 @@ class MediaProcessor {
           );
         }
       }
-    }, checkpoint);
+    });
   }
 
   Future<T> _withOutputLock<T>(

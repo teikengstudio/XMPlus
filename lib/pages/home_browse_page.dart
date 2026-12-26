@@ -46,6 +46,7 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
   Map<String, HomeAlbumStats> _stats = const {};
   int _category = 0, _sort = 1, _page = 0, _generation = 0;
   bool _busy = false, _hasMore = true, _retryReset = true;
+  bool _retryCategories = false;
   String? _error;
 
   @override
@@ -58,7 +59,7 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
     _client = widget.runtime.client;
     _category = widget.categoryId;
     widget.runtime.addListener(_accountChanged);
-    _load(reset: true);
+    unawaited(_load(reset: true));
   }
 
   @override
@@ -83,7 +84,8 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
     final client = widget.runtime.client;
     if (identical(client, _client)) return;
     _client = client;
-    _load(reset: true);
+    _categories = const [];
+    unawaited(_load(reset: true, clear: true));
   }
 
   bool _active(int generation, XmlyClient client) {
@@ -93,7 +95,11 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
     return mounted && generation == _generation && identical(client, _client);
   }
 
-  Future<void> _load({bool reset = false, bool clear = false}) async {
+  Future<void> _load({
+    bool reset = false,
+    bool clear = false,
+    bool reloadCategories = false,
+  }) async {
     AppLog.instance.trace(
       "lib/pages/home_browse_page.dart::_HomeBrowsePageState._load",
     );
@@ -116,6 +122,7 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
       _busy = true;
       _error = null;
       _retryReset = reset;
+      _retryCategories = reloadCategories;
       if (clear) {
         _albums = const [];
         _stats = const {};
@@ -131,7 +138,7 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
           );
 
           final api = XmlyBrowse(client);
-          if (_categories.isEmpty) {
+          if (reloadCategories || _categories.isEmpty) {
             final categories = await api.categories();
             if (!_active(generation, client)) return;
             setState(() {
@@ -219,7 +226,7 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
     _category = nextCategory;
     _sort = nextSort;
     if (_scroll.hasClients) _scroll.jumpTo(0);
-    _load(reset: true, clear: true);
+    unawaited(_load(reset: true, clear: true));
   }
 
   @override
@@ -257,7 +264,7 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
               AppLog.instance.trace(
                 "lib/pages/home_browse_page.dart::_HomeBrowsePageState.build.closure#1",
               );
-              _load(reset: true);
+              unawaited(_load(reset: true, reloadCategories: true));
             },
             icon: const AppIcon(Icons.refresh_rounded),
           ),
@@ -321,7 +328,7 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
                 AppLog.instance.trace(
                   "lib/pages/home_browse_page.dart::_HomeBrowsePageState.build.closure#5",
                 );
-                return _load(reset: true);
+                return _load(reset: true, reloadCategories: true);
               },
               child: AppScrollbar(
                 controller: _scroll,
@@ -356,7 +363,12 @@ class _HomeBrowsePageState extends State<HomeBrowsePage> {
                                   AppLog.instance.trace(
                                     "lib/pages/home_browse_page.dart::_HomeBrowsePageState.build.closure#6",
                                   );
-                                  _load(reset: _retryReset);
+                                  unawaited(
+                                    _load(
+                                      reset: _retryReset,
+                                      reloadCategories: _retryCategories,
+                                    ),
+                                  );
                                 },
                                 child: const Text('重试'),
                               ),

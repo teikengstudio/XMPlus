@@ -177,9 +177,9 @@ class MediaKitAudioDriver implements AudioDriver {
 
     if (_closed) throw StateError('播放器已关闭');
     MediaKit.ensureInitialized();
-    // Independent pitch remains 1.0 while scaletempo changes playback rate.
+    // Use mpv's default pitch correction when setRate changes playback speed.
     final player = Player(
-      configuration: const PlayerConfiguration(pitch: true, title: 'XMPlus'),
+      configuration: const PlayerConfiguration(title: 'XMPlus'),
     );
     _player = player;
     _subscriptions.addAll([
@@ -296,8 +296,8 @@ class MediaKitAudioDriver implements AudioDriver {
     });
   }
 
-  // Serialize Android device/session operations, including disposal. The returned
-  // future still reports command failures; only the queue tail handles its copy.
+  // Serialize device/session operations on every platform, including disposal.
+  // Command failures reach their caller; only the queue tail handles its copy.
   Future<void> _run(
     Future<void> Function() action, {
     required String operation,
@@ -307,7 +307,6 @@ class MediaKitAudioDriver implements AudioDriver {
       "lib/services/audio_driver.dart::MediaKitAudioDriver._run",
     );
 
-    if (!Platform.isAndroid) return _perform(operation, action, arguments);
     final result = _commands.then((_) async {
       AppLog.instance.trace(
         "lib/services/audio_driver.dart::MediaKitAudioDriver._run.closure#1",
@@ -488,7 +487,7 @@ class MediaKitAudioDriver implements AudioDriver {
       if (!_canPlay(intent)) return AudioPlayResult.cancelled;
     }
     await player.play();
-    if (Platform.isAndroid && !_canPlay(intent)) {
+    if (!_canPlay(intent)) {
       await player.pause();
       return AudioPlayResult.cancelled;
     }
@@ -557,7 +556,6 @@ class MediaKitAudioDriver implements AudioDriver {
             ),
             play: false,
           );
-          await player.setPitch(1.0);
         } finally {
           _opening = false;
         }

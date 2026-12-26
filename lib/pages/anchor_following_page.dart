@@ -423,7 +423,7 @@ class _AnchorFollowingPageState extends State<AnchorFollowingPage> {
                         AppLog.instance.trace(
                           "lib/pages/anchor_following_page.dart::_AnchorFollowingPageState.build.closure#1.closure#1",
                         );
-                        _open(anchor);
+                        unawaited(_open(anchor));
                       },
                     );
                   },

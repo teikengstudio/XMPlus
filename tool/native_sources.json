@@ -29,12 +29,12 @@
     "notice": "Windows媒体库改由锁定源码构建；CI仅保留运行库、许可和来源收据，不打包或发布对应源码归档及重链接对象，也不宣称源码材料或发行合规已完备。本地完整材料模式可另行保留源码。旧2023二进制缺口仅作历史证据，不作为新供应包授权。",
     "upstreamEntries": [
       {
-        "component": "Flutter framework 3.47.9",
-        "url": "https://github.com/flutter/flutter/tree/c197ca5199e9ee5661e865596c9c07294dfab51c"
+        "component": "Flutter framework 3.50.4",
+        "url": "https://github.com/flutter/flutter/tree/fd84ba6db81a704a5cc59ea539c3ecc244c930b3"
       },
       {
         "component": "Flutter engine",
-        "url": "https://github.com/flutter/flutter/tree/89c39edfdfae2949f6806e4a315c0c08522238b7/engine/src/flutter"
+        "url": "https://github.com/flutter/flutter/tree/9cd60c2018612c4602571f959abc20236181c996/engine/src/flutter"
       },
       {
         "component": "PiliPlus adapted UI",
@@ -228,13 +228,13 @@
     },
     {
       "name": "Flutter framework and engine",
-      "version": "3.47.9",
-      "frameworkCommit": "c197ca5199e9ee5661e865596c9c07294dfab51c",
-      "engineCommit": "89c39edfdfae2949f6806e4a315c0c08522238b7",
+      "version": "3.50.4",
+      "frameworkCommit": "fd84ba6db81a704a5cc59ea539c3ecc244c930b3",
+      "engineCommit": "9cd60c2018612c4602571f959abc20236181c996",
       "license": "BSD-3-Clause plus third-party notices",
-      "binarySha256": "30494fb08f9f101a8fbe42568110aaa160efbd7341f3cfe877dc14214be3a233",
+      "binarySha256": "e86193402203c58a54ac1e870d7a791bad8bc1936105368a0b1048a723b5c38e",
       "fullNotices": "licenses/native/licenses/Flutter-engine-third-party.txt",
-      "sourceStatus": "current framework and monorepo engine revisions identified; retained Flutter source archives and DEPS evidence describe the earlier SDK, not these revisions; current exact source archives and fetched third-party dependency trees have not been collected and no whole-engine reproducible-build claim is made",
+      "sourceStatus": "selected SDK windows-x64-release/flutter_windows.dll identified by binarySha256; framework and monorepo engine revisions, SDK version, DEPS and legal notices refreshed from Flutter 3.50.4; retained Flutter source archives and PE import snapshots describe earlier SDK binaries, not these revisions; current exact source archives and fetched third-party dependency trees have not been collected and no whole-engine reproducible-build claim is made",
       "staleSdkSourceLink": "Historical SDK 3.47.5 license.windows_flutter.md linked flutter/engine at af7e796e161ae0bb1ff0758c71a7105418bd9ded; codeload returned 404 and that exact revision was collected from flutter/flutter monorepo. Current SDK binary notice still uses legacy flutter/engine links; the current monorepo source links above do not assert collection of current source archives."
     },
     {
@@ -583,17 +583,17 @@
     },
     {
       "path": "licenses/native/evidence/Flutter-DEPS.txt",
-      "sha256": "6cbcd2c06ca89b6fb881c205000d18145b034fb9351081076feb26e521da323b",
-      "size": 38701,
-      "source": "https://github.com/flutter/flutter/blob/6a19cca56475dbfba1478ee68d7bd0c2ef891da1/DEPS",
-      "role": "framework source dependency pins"
+      "sha256": "e308ed305877ff2e599b6027b6579464200edb4abb287dcf18d11b50bf4fd637",
+      "size": 40709,
+      "source": "https://github.com/flutter/flutter/blob/fd84ba6db81a704a5cc59ea539c3ecc244c930b3/DEPS",
+      "role": "selected Flutter 3.50.4 SDK dependency pins; does not include fetched third-party source trees"
     },
     {
       "path": "licenses/native/evidence/Flutter-windows-binary-license.txt",
-      "sha256": "e5e806f2665cc1dd761775c7c32f08e89ec8dbc2b1665b9d282f8459ac78b3f0",
+      "sha256": "84dd1188cc37016e4b5d289c77598da0deb405bd309b3ce12275f59ffa57c91b",
       "size": 578,
-      "source": "Flutter SDK release engine artifact",
-      "role": "source entry shipped with engine artifact"
+      "source": "Flutter SDK 3.50.4 bin/cache/artifacts/engine/windows-x64-release/license.windows_flutter.md; engine 9cd60c2018612c4602571f959abc20236181c996",
+      "role": "unaltered source entry shipped with selected release engine artifact; legacy upstream links are retained as shipped"
     },
     {
       "path": "licenses/native/evidence/Microsoft.Web.WebView2-1.0.2792.45.nuspec",
@@ -632,10 +632,10 @@
     },
     {
       "path": "licenses/native/evidence/flutter.version.json",
-      "sha256": "4dd63400c031756d235f0a3ae33ea94eb80170a0bb327580324c68d53b7b4c42",
+      "sha256": "db11e0ad654fe27793358e05c536741b12f99c20fb3149a527069fb11c2d4791",
       "size": 559,
-      "source": "local fixed Flutter SDK",
-      "role": "SDK framework and engine identities"
+      "source": "selected Flutter SDK bin/cache/flutter.version.json",
+      "role": "Flutter 3.50.4 / Dart 3.14.4 framework, engine revision and engine content-hash identities"
     },
     {
       "path": "licenses/native/evidence/jni-native-CMakeLists.txt",
@@ -711,14 +711,14 @@
       "path": "licenses/native/licenses/Flutter-BSD.txt",
       "sha256": "a3a9fd82f800a47377f7d3f60c60a5c91cae0495be8f329031e1448ce0f5dab9",
       "size": 1544,
-      "source": "https://github.com/flutter/flutter/blob/c197ca5199e9ee5661e865596c9c07294dfab51c/LICENSE",
+      "source": "https://github.com/flutter/flutter/blob/fd84ba6db81a704a5cc59ea539c3ecc244c930b3/LICENSE",
       "role": "Flutter framework full license"
     },
     {
       "path": "licenses/native/licenses/Flutter-engine-third-party.txt",
-      "sha256": "3c0040023a5789bf56d6bf41fd44f08b21758523d41f128fb7dd6beb398d1191",
-      "size": 1269349,
-      "source": "Flutter SDK 3.47.9 sky_engine/license; engine 89c39edfdfae2949f6806e4a315c0c08522238b7",
+      "sha256": "0d5050142d6b4605704d8844fcd5656ac23e718cf8f7d1e41149950da5edb4ef",
+      "size": 1331982,
+      "source": "Flutter SDK 3.50.4 bin/cache/pkg/sky_engine/license; engine 9cd60c2018612c4602571f959abc20236181c996",
       "role": "full engine and third-party notices shipped by SDK"
     },
     {
@@ -964,14 +964,14 @@
       "sha256": "2eb68ccc99c47094af09a72de8b7e83b38ca78394865bf04c71fe3e58791697c",
       "size": 34727119,
       "source": "https://github.com/flutter/flutter/tree/6a19cca56475dbfba1478ee68d7bd0c2ef891da1",
-      "role": "git archive of exact installed framework commit, includes engine sources and DEPS; fetched third-party dependency trees are not included"
+      "role": "historical framework git archive at 6a19cca56475dbfba1478ee68d7bd0c2ef891da1, not selected Flutter 3.50.4; includes that revision's engine sources and DEPS, not fetched third-party dependency trees"
     },
     {
       "path": "licenses/native/sources/flutter-engine-monorepo-af7e796e161ae0bb1ff0758c71a7105418bd9ded.tar.gz",
       "sha256": "e41b910089aa7031afcfde6c1af7786c6e64f3dc686238065009225ca1ffb94d",
       "size": 34598859,
       "source": "https://codeload.github.com/flutter/flutter/tar.gz/af7e796e161ae0bb1ff0758c71a7105418bd9ded",
-      "role": "exact engine revision in Flutter monorepo; dependency DEPS source pins included, fetched third-party source trees not included"
+      "role": "historical SDK 3.47.5 engine revision archive in Flutter monorepo, not selected Flutter 3.50.4 engine; includes that revision's DEPS source pins, not fetched third-party source trees"
     },
     {
       "path": "licenses/native/sources/flutter_inappwebview_windows-0.6.0.tar.gz",
@@ -1212,5 +1212,5 @@
     "Homepage or source link alone is not treated as complete corresponding source.",
     "This manifest does not offer an unfulfillable written-source offer and does not authorize public distribution."
   ],
-  "binaryImportSummaryScope": "Prebuilt dependency and historical generated-plugin import observations; actual current bundle file identities are in BUILD-MANIFEST.json."
+  "binaryImportSummaryScope": "Historical PE import observations, including flutter_windows.dll and licenses/native/evidence/native-pe-imports.json; recorded hashes and import lists describe the original binaries, not the selected Flutter 3.50.4 engine. Actual current bundle file identities are in BUILD-MANIFEST.json."
 }

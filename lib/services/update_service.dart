@@ -139,33 +139,6 @@ class UpdateRelease {
       pre: value.preRelease.isEmpty ? null : value.preRelease.join('.'),
     );
   }
-
-  /// Exact filenames prevent selecting another architecture or a source archive.
-  Uri downloadUri({
-    required String platform,
-    List<String> androidAbis = const [],
-  }) {
-    AppLog.instance.trace(
-      "lib/services/update_service.dart::UpdateRelease.downloadUri",
-    );
-
-    final suffixes = switch (platform) {
-      'android' => [
-        for (final abi in androidAbis)
-          if (const {'arm64-v8a', 'armeabi-v7a', 'x86_64'}.contains(abi))
-            'android-$abi.apk',
-      ],
-      'windows-x64' => ['windows-x64-setup.exe'],
-      _ => <String>[],
-    };
-    for (final suffix in suffixes) {
-      final name = 'XMPlus-$version-$suffix';
-      for (final asset in _assets) {
-        if (asset.name == name) return asset.uri;
-      }
-    }
-    return page;
-  }
 }
 
 class _UpdateAsset {
@@ -235,6 +208,8 @@ class UpdateService extends ChangeNotifier {
   String? error;
   bool _disposed = false;
   int? _githubRetryAt;
+  static const _maxGitHubCooldown = Duration(hours: 1);
+  static const _maxUpdateBytes = 1024 * 1024 * 1024;
 
   Map get _preferences {
     AppLog.instance.trace(
@@ -480,11 +455,21 @@ class UpdateService extends ChangeNotifier {
     );
   }
 
+  static bool _connectionFailed(DioException failure) {
+    AppLog.instance.trace(
+      'lib/services/update_service.dart::UpdateService._connectionFailed',
+    );
+    return (failure.type == DioExceptionType.connectionTimeout ||
+            failure.type == DioExceptionType.connectionError) &&
+        failure.error is! TlsException;
+  }
+
   static int _githubRetryDeadline(Headers headers) {
     AppLog.instance.trace(
       'lib/services/update_service.dart::UpdateService._githubRetryDeadline',
     );
     final now = DateTime.now().millisecondsSinceEpoch;
+    final maximum = now + _maxGitHubCooldown.inMilliseconds;
     final delay = serverRetryAfter(
       headers[HttpHeaders.retryAfterHeader]?.firstOrNull,
     );
@@ -493,12 +478,12 @@ class UpdateService extends ChangeNotifier {
       final reset = int.tryParse(
         headers['x-ratelimit-reset']?.firstOrNull ?? '',
       );
-      if (reset != null && reset > deadline ~/ 1000 && reset <= 8640000000000) {
-        deadline = reset * 1000;
+      if (reset != null && reset > deadline ~/ 1000) {
+        deadline = reset > maximum ~/ 1000 ? maximum : reset * 1000;
       }
     }
     return deadline > now
-        ? deadline
+        ? deadline.clamp(now, maximum).toInt()
         : now + const Duration(minutes: 15).inMilliseconds;
   }
 
@@ -546,8 +531,14 @@ class UpdateService extends ChangeNotifier {
       }
     }
     // A GitHub cooldown must not block the independent website request.
-    final retryAt = _githubRetryAt ?? _preferences['githubRetryAt'];
-    if (retryAt is int && retryAt > DateTime.now().millisecondsSinceEpoch) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var retryAt = _githubRetryAt ?? _preferences['githubRetryAt'];
+    if (retryAt is int && retryAt > now + _maxGitHubCooldown.inMilliseconds) {
+      retryAt = now + _maxGitHubCooldown.inMilliseconds;
+      _githubRetryAt = retryAt;
+      if (!_disposed) await _save({'githubRetryAt': retryAt});
+    }
+    if (retryAt is int && retryAt > now) {
       throw const _GitHubDeferred();
     }
     try {
@@ -563,8 +554,7 @@ class UpdateService extends ChangeNotifier {
       }
       // Only failure to establish a connection triggers the automatic fallback.
       // HTTP failures, TLS errors and response timeouts stay on the chosen source.
-      if (selected != UpdateSource.automatic ||
-          failure.type != DioExceptionType.connectionTimeout)
+      if (selected != UpdateSource.automatic || !_connectionFailed(failure))
         rethrow;
       return _xinLatest();
     }
@@ -833,6 +823,80 @@ class UpdateService extends ChangeNotifier {
     }
   }
 
+  Future<void> _receiveUpdate(
+    Uri uri,
+    File partial,
+    int maximum,
+    CancelToken token,
+    void Function(String, double?) progress,
+  ) async {
+    AppLog.instance.trace(
+      'lib/services/update_service.dart::UpdateService._receiveUpdate',
+    );
+    // A size violation must abort the request without becoming a user cancel.
+    final transfer = CancelToken();
+    final cancellation = token.whenCancel.asStream().listen(transfer.cancel);
+    StreamIterator<Uint8List>? chunks;
+    RandomAccessFile? output;
+    try {
+      _checkCancelled(token);
+      final response = await _http.get<ResponseBody>(
+        uri.toString(),
+        cancelToken: transfer,
+        options: Options(
+          responseType: ResponseType.stream,
+          followRedirects: true,
+          maxRedirects: 5,
+          receiveTimeout: const Duration(minutes: 2),
+          headers: const {'Accept': 'application/octet-stream'},
+        ),
+      );
+      chunks = StreamIterator(response.data!.stream);
+      final encoding = response
+          .headers[Headers.contentEncodingHeader]
+          ?.firstOrNull
+          ?.toLowerCase();
+      final total = const {'gzip', 'deflate', 'compress'}.contains(encoding)
+          ? -1
+          : int.tryParse(
+                  response.headers[Headers.contentLengthHeader]?.firstOrNull ??
+                      '',
+                ) ??
+                -1;
+      if (total > maximum) {
+        throw const FormatException('安装包超过预期大小，已停止下载');
+      }
+      output = await partial.open(mode: FileMode.write);
+      var received = 0;
+      while (await chunks.moveNext()) {
+        _checkCancelled(token);
+        final chunk = chunks.current;
+        if (chunk.length > maximum - received) {
+          throw const FormatException('安装包超过预期大小，已停止下载');
+        }
+        await output.writeFrom(chunk);
+        received += chunk.length;
+        progress(
+          '正在下载更新…',
+          total > 0 ? (received / total).clamp(0.0, 1.0) : null,
+        );
+      }
+    } catch (_) {
+      transfer.cancel('Update transfer stopped');
+      rethrow;
+    } finally {
+      try {
+        await chunks?.cancel();
+      } finally {
+        try {
+          await output?.close();
+        } finally {
+          await cancellation.cancel();
+        }
+      }
+    }
+  }
+
   Future<_UpdateDownload> _download(
     UpdateRelease release,
     CancelToken token,
@@ -847,6 +911,12 @@ class UpdateService extends ChangeNotifier {
       final names = await _assetNames(release);
       _checkCancelled(token);
       final (asset, sums) = await _resolveAsset(release, names, token);
+      if (asset.size != null && asset.size! > _maxUpdateBytes) {
+        throw const FormatException('安装包过大，已停止下载');
+      }
+      final maximum = asset.size != null && asset.size! > 0
+          ? asset.size!
+          : _maxUpdateBytes;
       final expected = await _checksum(release, asset, sums, token);
       _checkCancelled(token);
       final root = Platform.isAndroid
@@ -858,27 +928,7 @@ class UpdateService extends ChangeNotifier {
       _checkCancelled(token);
       partial = File(p.join(directory.path, '${asset.name}.part'));
       progress('正在下载更新…', null);
-      await _http.download(
-        asset.uri.toString(),
-        partial.path,
-        cancelToken: token,
-        deleteOnError: true,
-        options: Options(
-          followRedirects: true,
-          maxRedirects: 5,
-          receiveTimeout: const Duration(minutes: 2),
-          headers: const {'Accept': 'application/octet-stream'},
-        ),
-        onReceiveProgress: (received, total) {
-          AppLog.instance.trace(
-            'lib/services/update_service.dart::UpdateService._download.closure#1',
-          );
-          progress(
-            '正在下载更新…',
-            total > 0 ? (received / total).clamp(0.0, 1.0) : null,
-          );
-        },
-      );
+      await _receiveUpdate(asset.uri, partial, maximum, token, progress);
       _checkCancelled(token);
       progress('正在校验安装包…', null);
       await _verify(_UpdateDownload(partial, expected, asset.size), token);
@@ -896,7 +946,7 @@ class UpdateService extends ChangeNotifier {
           source == UpdateSource.automatic &&
           release._xinVersionId == null &&
           failure is DioException &&
-          failure.type == DioExceptionType.connectionTimeout) {
+          _connectionFailed(failure)) {
         if (partial != null) {
           await _deleteFile(partial);
           partial = null;

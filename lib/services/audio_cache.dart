@@ -278,12 +278,12 @@ class AudioCache {
         : null;
     _ranges = latest['ranges'] == true;
     _format = latest['format'] is String ? latest['format'] as String : '';
-    if (!_ranges || _length == null || latest['blocks'] is! Map) return;
+    if (latest['blocks'] is! Map) return;
     for (final entry in (latest['blocks'] as Map).entries) {
       final index = int.tryParse(entry.key.toString());
       if (index == null ||
           index < 0 ||
-          index * blockSize >= _length! ||
+          (_length != null && index * blockSize >= _length!) ||
           entry.value is! String)
         continue;
       final file = _block(index);
@@ -293,7 +293,41 @@ class AudioCache {
         _blocks[index] = entry.value as String;
       }
     }
+    if (!_ranges) {
+      var index = 0;
+      while (_blocks.containsKey(index)) {
+        index++;
+      }
+      // Sequential replay needs a contiguous prefix; later blocks cannot bridge
+      // a missing or corrupt block and remain unreferenced until rewritten.
+      for (final retained in _blocks.keys.toList()) {
+        if (retained >= index) _blocks.remove(retained);
+      }
+      await _restoreSequentialPartial();
+    }
     // A resumed cache is not readable until a new upstream response verifies it.
+  }
+
+  Future<void> _restoreSequentialPartial() async {
+    AppLog.instance.trace(
+      "lib/services/audio_cache.dart::AudioCache._restoreSequentialPartial",
+    );
+    var index = 0;
+    while (_blocks.containsKey(index)) {
+      index++;
+    }
+    _partialBlock = null;
+    _partialBytes = 0;
+    if (_length != null && index * blockSize >= _length!) return;
+    final partial = _part(index);
+    if (!await partial.exists()) return;
+    final bytes = await partial.length();
+    if (bytes > 0 &&
+        bytes <= blockSize &&
+        (_length == null || index * blockSize + bytes <= _length!)) {
+      _partialBlock = index;
+      _partialBytes = bytes;
+    }
   }
 
   Future<void> _save({int? index, String? digest}) async {
@@ -627,12 +661,7 @@ class AudioCache {
       final previousDiagnostic = _diagnostic;
       _diagnostic = null;
       try {
-        await _fetch(
-          index,
-          epoch,
-          resumeSequential: attempt > 0,
-          verifyOnly: verifyOnly,
-        );
+        await _fetch(index, epoch, verifyOnly: verifyOnly);
         _diagnostic?.succeeded();
         _diagnostic?.responseBytes = null;
         return;
@@ -1059,9 +1088,8 @@ class AudioCache {
   Future<bool> _metadata(
     HttpClientResponse response,
     int? size,
-    bool ranges, {
-    bool resumeSequential = false,
-  }) async {
+    bool ranges,
+  ) async {
     AppLog.instance.trace(
       "lib/services/audio_cache.dart::AudioCache._metadata",
     );
@@ -1071,25 +1099,24 @@ class AudioCache {
     final hadBytes = _blocks.isNotEmpty || _partialBytes > 0;
     final changed =
         hadBytes &&
-        (_length != size ||
+        ((ranges
+                ? _length != size
+                : size != null &&
+                      (_length != null
+                          ? _length != size
+                          : downloadedBytes > size)) ||
             _etag != etag ||
             _modified != modified ||
-            _ranges != ranges ||
-            (!ranges && !resumeSequential));
+            _ranges != ranges);
     if (changed) await _reset();
-    _length = size;
+    _length = size ?? (ranges || changed ? null : _length);
     _etag = etag;
     _modified = modified;
     _ranges = ranges;
     return changed;
   }
 
-  Future<void> _fetch(
-    int index,
-    int epoch, {
-    bool resumeSequential = false,
-    bool verifyOnly = false,
-  }) async {
+  Future<void> _fetch(int index, int epoch, {bool verifyOnly = false}) async {
     AppLog.instance.trace("lib/services/audio_cache.dart::AudioCache._fetch");
 
     final start = index * blockSize;
@@ -1135,16 +1162,18 @@ class AudioCache {
       throw const XmlyException('invalid_media', '服务器未返回有效音频');
     }
     if (response.statusCode == 200) {
-      final changed = await _metadata(
+      // Retained sequential bytes stay unreadable until replay has compared
+      // the complete prefix, not merely the media signature.
+      _validated = false;
+      await _metadata(
         response,
         response.contentLength < 0 ? null : response.contentLength,
         false,
-        resumeSequential: resumeSequential,
       );
-      final resumeBytes = resumeSequential && !changed ? downloadedBytes : 0;
-      if (resumeBytes == 0 && (_blocks.isNotEmpty || _partialBytes > 0)) {
-        await _reset();
-      }
+      // A failed write/flush can leave more bytes on disk than were published
+      // in memory. Replay verifies that actual partial file before appending.
+      await _restoreSequentialPartial();
+      final resumeBytes = downloadedBytes;
       await _sequential(response, result.finalUri, epoch, resumeBytes);
       return;
     }
@@ -1326,8 +1355,16 @@ class AudioCache {
           }
           offset += count;
           position += count;
+          if (offset % blockSize == 0 && _partialBlock == index) {
+            await _finishSequentialBlock(index);
+          }
+          if (offset == resumeBytes) {
+            _validated = true;
+            _signal();
+          }
           continue;
         }
+        _validated = true;
         writer ??= await _part(index).open(
           mode: offset % blockSize == 0 ? FileMode.write : FileMode.append,
         );
@@ -1384,7 +1421,7 @@ class AudioCache {
             return _diagnosticPrefix(0, prefix: initial);
           };
           _format = _sniff(initial);
-          _validated = true;
+          // writeChunk releases readers only after validating retained bytes.
           sniffed = true;
           _checkProducer(epoch);
           _audio.rememberFinalUri(finalUri);
@@ -1409,7 +1446,7 @@ class AudioCache {
           return _diagnosticPrefix(0, prefix: initial);
         };
         _format = _sniff(initial);
-        _validated = true;
+        // writeChunk releases readers only after validating retained bytes.
         _checkProducer(epoch);
         _audio.rememberFinalUri(finalUri);
         await writeChunk(initial);
@@ -1421,7 +1458,9 @@ class AudioCache {
       if (writer != null) {
         await writer!.close();
         writer = null;
-        await _finishSequentialBlock((offset - 1) ~/ blockSize);
+      }
+      if (_partialBlock != null && _partialBytes > 0) {
+        await _finishSequentialBlock(_partialBlock!);
       }
       await _save();
     } on XmlyException catch (error) {
@@ -1448,10 +1487,12 @@ class AudioCache {
       final target = _block(index);
       if (await target.exists()) await target.delete();
       await temporary.rename(target.path);
-      await _save(index: index, digest: digest);
+      // Publish the renamed block in memory before saving the index. A failed
+      // index write may be retried without reopening a now-missing .part file.
       _blocks[index] = digest;
       _partialBlock = null;
       _partialBytes = 0;
+      await _save();
     });
   }
 
@@ -1653,16 +1694,31 @@ class AudioCache {
       final generation = _generation;
       final output = File(outputPath);
       await output.create(exclusive: true);
-      final handle = await output.open(mode: FileMode.writeOnly);
       try {
-        await for (final chunk in stream(0, _length)) {
-          if (_generation != generation)
-            throw const XmlyException('cache_source_changed', '音频来源已变化');
-          await handle.writeFrom(chunk);
+        final handle = await output.open(mode: FileMode.writeOnly);
+        try {
+          await for (final chunk in stream(0, _length)) {
+            if (_generation != generation)
+              throw const XmlyException('cache_source_changed', '音频来源已变化');
+            await handle.writeFrom(chunk);
+          }
+          await handle.flush();
+        } finally {
+          await handle.close();
         }
-        await handle.flush();
-      } finally {
-        await handle.close();
+      } catch (_) {
+        try {
+          await output.delete();
+        } on FileSystemException catch (error, stack) {
+          AppLog.instance.write(
+            AppLogLevel.warning,
+            'audio_cache',
+            '清理未完成的源音频失败',
+            error: error,
+            stackTrace: stack,
+          );
+        }
+        rethrow;
       }
       return output.path;
     });
@@ -2006,21 +2062,23 @@ class AudioProxy {
           response.add(chunk);
           diagnostic.responseByteCount =
               (diagnostic.responseByteCount ?? 0) + chunk.length;
-          response.flush().then(
-            (_) {
-              AppLog.instance.trace(
-                "lib/services/audio_cache.dart::AudioProxy._pipe.closure#1.closure#1",
-              );
+          unawaited(
+            response.flush().then(
+              (_) {
+                AppLog.instance.trace(
+                  "lib/services/audio_cache.dart::AudioProxy._pipe.closure#1.closure#1",
+                );
 
-              if (!done.isCompleted) subscription.resume();
-            },
-            onError: (Object error, StackTrace stack) {
-              AppLog.instance.trace(
-                "lib/services/audio_cache.dart::AudioProxy._pipe.closure#1.closure#2",
-              );
+                if (!done.isCompleted) subscription.resume();
+              },
+              onError: (Object error, StackTrace stack) {
+                AppLog.instance.trace(
+                  "lib/services/audio_cache.dart::AudioProxy._pipe.closure#1.closure#2",
+                );
 
-              finish(error, stack);
-            },
+                finish(error, stack);
+              },
+            ),
           );
         } catch (error, stack) {
           finish(error, stack);
@@ -2037,24 +2095,26 @@ class AudioProxy {
     );
     // Socket teardown stops this reader even while it is waiting for a missing
     // block; no cancellation reaches the cache's separately-owned producer.
-    response.done.then(
-      (_) {
-        AppLog.instance.trace(
-          "lib/services/audio_cache.dart::AudioProxy._pipe.closure#3",
-        );
+    unawaited(
+      response.done.then(
+        (_) {
+          AppLog.instance.trace(
+            "lib/services/audio_cache.dart::AudioProxy._pipe.closure#3",
+          );
 
-        if (!done.isCompleted) {
-          diagnostic.cancelled('Local reader disconnected');
-        }
-        finish();
-      },
-      onError: (Object error, StackTrace stack) {
-        AppLog.instance.trace(
-          "lib/services/audio_cache.dart::AudioProxy._pipe.closure#4",
-        );
+          if (!done.isCompleted) {
+            diagnostic.cancelled('Local reader disconnected');
+          }
+          finish();
+        },
+        onError: (Object error, StackTrace stack) {
+          AppLog.instance.trace(
+            "lib/services/audio_cache.dart::AudioProxy._pipe.closure#4",
+          );
 
-        finish(error, stack);
-      },
+          finish(error, stack);
+        },
+      ),
     );
     try {
       await done.future;
