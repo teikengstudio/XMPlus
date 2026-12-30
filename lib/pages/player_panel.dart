@@ -15,6 +15,7 @@ import '../common/widgets/confirmation_dialog.dart';
 import '../common/widgets/logged_network_image.dart';
 import '../common/widgets/local_panel.dart';
 import '../common/widgets/playback_action_button.dart';
+import '../models/manuscript.dart';
 import '../models/xmly_models.dart';
 import '../services/app_log.dart';
 import '../services/app_runtime.dart';
@@ -22,6 +23,7 @@ import 'anchor_page.dart';
 import 'catalogue_page.dart';
 import 'manuscript_reader.dart';
 import 'playback_mode_control.dart';
+import 'timed_manuscript_reader.dart';
 import 'playback_settings_page.dart';
 import 'player_interface_settings.dart';
 import 'playback_skip_control.dart';
@@ -388,7 +390,8 @@ class _PlayerPanelState extends State<PlayerPanel> {
   bool _liked = false, _likeBusy = false, _likeCountLoading = false;
   int _likeRequest = 0, _likeCountRequest = 0;
   XmlyClient? _manuscriptClient;
-  String? _manuscriptKey, _manuscriptTrackId, _manuscript, _manuscriptError;
+  String? _manuscriptKey, _manuscriptTrackId, _manuscriptError;
+  Manuscript? _manuscript;
   bool _manuscriptLoading = false;
   bool _manuscriptLoaded = false;
   int _manuscriptRequest = 0;
@@ -993,18 +996,47 @@ class _PlayerPanelState extends State<PlayerPanel> {
     if (_manuscript == null) {
       return const Center(child: Text('此声音暂无文稿'));
     }
+    final manuscript = _manuscript!;
+    final player = _runtime.player;
+    final epoch = player.playbackEpoch;
+    final readerKey = ValueKey((
+      _manuscriptClient,
+      _manuscriptKey,
+      _manuscriptTrackId,
+    ));
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 900),
-        child: ManuscriptReader(
-          key: ValueKey((
-            _manuscriptClient,
-            _manuscriptKey,
-            _manuscriptTrackId,
-          )),
-          manuscript: _manuscript!,
-          showTitle: false,
-        ),
+        child: manuscript.segments.isEmpty
+            ? ManuscriptReader(
+                key: readerKey,
+                manuscript: manuscript.content,
+                showTitle: false,
+              )
+            : TimedManuscriptReader(
+                key: readerKey,
+                manuscript: manuscript,
+                position: (player.position * 1000).round(),
+                onSeek: _busy
+                    ? null
+                    : (milliseconds) {
+                        AppLog.instance.trace(
+                          'lib/pages/player_panel.dart::_PlayerPanelState._manuscriptPage.closure#2',
+                        );
+                        if (player.current?.id != track.id) return;
+                        unawaited(
+                          _act(() {
+                            AppLog.instance.trace(
+                              'lib/pages/player_panel.dart::_PlayerPanelState._manuscriptPage.closure#2.closure#1',
+                            );
+                            return player.seek(
+                              milliseconds / 1000,
+                              expectedEpoch: epoch,
+                            );
+                          }),
+                        );
+                      },
+              ),
       ),
     );
   }

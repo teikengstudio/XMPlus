@@ -9,6 +9,7 @@ import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 import 'package:synchronized/synchronized.dart';
 
+import '../models/manuscript.dart';
 import '../models/xmly_models.dart';
 import '../services/app_log.dart';
 import '../services/network_retry.dart';
@@ -19,6 +20,7 @@ class XmlyClient {
   static final Map<String, _BalanceChanges> _balanceChanges = {};
   static final _readPolicyKey = Object();
   static final _paidAuthorizationKey = Object();
+  static final _manuscriptRequestKey = Object();
   static const mobile = 'https://mobile.ximalaya.com';
   static const cachedAlbumOrigin = 'https://mobwsa.ximalaya.com';
   static const searchOrigin = 'https://www.ximalaya.com';
@@ -182,9 +184,119 @@ class XmlyClient {
         path == '/front-vertical';
   }
 
+  static bool _manuscriptEndpoint(String method, String origin, String path) {
+    AppLog.instance.trace(
+      'lib/api/xmly_client.dart::XmlyClient._manuscriptEndpoint',
+    );
+    return method == 'GET' &&
+        origin == mobile &&
+        (path == '/mobile-track/richIntro' ||
+            RegExp(
+              r'^/mobile-playpage/playpage/tabs/v2/[1-9][0-9]{0,18}/ts-[0-9]+$',
+            ).hasMatch(path));
+  }
+
+  static bool _manuscriptCdnEndpoint(
+    String method,
+    String origin,
+    String path, {
+    String? originalPath,
+  }) {
+    AppLog.instance.trace(
+      'lib/api/xmly_client.dart::XmlyClient._manuscriptCdnEndpoint',
+    );
+    final uri = Uri.tryParse(origin);
+    if (method != 'GET' ||
+        uri == null ||
+        uri.scheme != 'https' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        origin != uri.origin) {
+      return false;
+    }
+    final context =
+        Zone.current[_manuscriptRequestKey]
+            as ({String originalPath, Uri uri})?;
+    originalPath ??= context?.originalPath;
+    if (uri.host.endsWith('.xmcdn.com')) {
+      return uri.port == 443 &&
+          RegExp(r'^/download/1\.0\.0/storages/[A-Za-z0-9_/-]+\.txt$')
+              .hasMatch(path) &&
+          (originalPath == null || path == originalPath);
+    }
+    return originalPath != null &&
+        uri.host.endsWith('.qrstuvwxyzab.com') &&
+        uri.port == 22443 &&
+        RegExp('^(?:/[A-Za-z0-9_-]+)?${RegExp.escape(originalPath)}\$')
+            .hasMatch(path);
+  }
+
+  static Uri _manuscriptUri(String value, {String? originalPath}) {
+    AppLog.instance.trace(
+      'lib/api/xmly_client.dart::XmlyClient._manuscriptUri',
+    );
+    final uri = Uri.tryParse(value);
+    if (value.length > 16384 ||
+        RegExp(r'[\x00-\x20]').hasMatch(value) ||
+        uri == null ||
+        uri.scheme != 'https' ||
+        !uri.hasAuthority ||
+        uri.hasFragment ||
+        uri.userInfo.isNotEmpty ||
+        !_manuscriptCdnEndpoint(
+          'GET',
+          uri.origin,
+          uri.path,
+          originalPath: originalPath,
+        )) {
+      throw const XmlyException('protocol', 'AI 文稿来源地址无效');
+    }
+    return uri;
+  }
+
+  Future<Map<String, dynamic>> _manuscriptBody(Uri initial) async {
+    AppLog.instance.trace(
+      'lib/api/xmly_client.dart::XmlyClient._manuscriptBody',
+    );
+    var uri = initial;
+    var redirects = 0;
+    while (true) {
+      final body = await runZoned(
+        () {
+          AppLog.instance.trace(
+            'lib/api/xmly_client.dart::XmlyClient._manuscriptBody.closure#1',
+          );
+          return request('GET', uri.origin, uri.path, account: false);
+        },
+        zoneValues: {
+          _manuscriptRequestKey: (originalPath: initial.path, uri: uri),
+        },
+      );
+      final location = body['redirect'];
+      if (location == null) return body;
+      if (location is! String || location.isEmpty || redirects++ >= 3) {
+        throw const XmlyException('protocol', 'AI 文稿重定向过多或无效');
+      }
+      try {
+        if (RegExp(r'[\x00-\x20]').hasMatch(location)) {
+          throw const FormatException();
+        }
+        uri = _manuscriptUri(
+          uri.resolve(location).toString(),
+          originalPath: initial.path,
+        );
+      } on FormatException catch (error) {
+        final failure = XmlyException('protocol', 'AI 文稿重定向地址无效');
+        AppLog.instance.linkError(failure, error);
+        throw failure;
+      }
+    }
+  }
+
   static bool _endpoint(String method, String origin, String path) {
     AppLog.instance.trace("lib/api/xmly_client.dart::XmlyClient._endpoint");
 
+    if (_manuscriptCdnEndpoint(method, origin, path)) return true;
     if (origin == cachedAlbumOrigin)
       return method == 'GET' && path == _historyQueryPath;
     if (origin == paidOrigin)
@@ -260,6 +372,7 @@ class XmlyClient {
               '/lite-mobile/like/v1/user-likes',
             ].contains(path) ||
             _playpageEndpoint(method, origin, path) ||
+            _manuscriptEndpoint(method, origin, path) ||
             _albumOverviewEndpoint(method, origin, path) ||
             RegExp(r'^/mobile/track/[1-9][0-9]{0,18}$').hasMatch(path) ||
             RegExp(
@@ -500,6 +613,8 @@ class XmlyClient {
         throw const XmlyException('client_closed', '连接已关闭', definitive: true);
       method = method.toUpperCase();
       if (!_endpoint(method, origin, path) ||
+          (account && _manuscriptEndpoint(method, origin, path)) ||
+          (account && _manuscriptCdnEndpoint(method, origin, path)) ||
           (account && _publicAnchorTrackEndpoint(method, origin, path)) ||
           (account && origin == pcOrigin) ||
           (account &&
@@ -714,7 +829,10 @@ class XmlyClient {
       params.remove('uid');
       data = {...params, 'signature': signature};
     }
-    const responseLimit = _maxResponse;
+    // The CDN hex encoding doubles the bounded plaintext JSON size.
+    final responseLimit = _manuscriptCdnEndpoint(method, origin, path)
+        ? 2 * _maxResponse
+        : _maxResponse;
     late final limitError = XmlyException(
       'response_too_large',
       '响应超过 ${responseLimit ~/ (1024 * 1024)} MiB 上限',
@@ -723,6 +841,9 @@ class XmlyClient {
       'Accept': origin == collector ? '*/*' : 'application/json',
       if (origin == collector || _albumOverviewEndpoint(method, origin, path))
         'User-Agent': 'ting_3.4.10.3(Android,30)',
+      if (_manuscriptEndpoint(method, origin, path) ||
+          _manuscriptCdnEndpoint(method, origin, path))
+        'User-Agent': 'ting_9.4.74.3',
       if (authenticated) 'Cookie': credentials!.cookie,
       if (authenticated && origin == searchOrigin) ...{
         'Origin': searchOrigin,
@@ -736,6 +857,16 @@ class XmlyClient {
               : null,
         ),
     };
+    final manuscriptRequest =
+        Zone.current[_manuscriptRequestKey]
+            as ({String originalPath, Uri uri})?;
+    final requestUrl =
+        !authenticated &&
+            manuscriptRequest != null &&
+            manuscriptRequest.uri.origin == origin &&
+            manuscriptRequest.uri.path == path
+        ? manuscriptRequest.uri.toString()
+        : '$origin$path';
     final options =
         Options(
           method: method,
@@ -756,7 +887,7 @@ class XmlyClient {
               : Headers.jsonContentType,
         ).compose(
           _dio.options,
-          '$origin$path',
+          requestUrl,
           queryParameters: query,
           data: data,
           cancelToken: cancel,
@@ -833,6 +964,15 @@ class XmlyClient {
           }
         }
       }
+      if (_manuscriptCdnEndpoint(method, origin, path) &&
+          const [301, 302, 303, 307, 308].contains(status)) {
+        final location = response.headers.value('location');
+        if (location == null || location.isEmpty) {
+          throw const XmlyException('protocol', 'AI 文稿重定向地址缺失');
+        }
+        diagnostic.succeeded();
+        return {'redirect': location};
+      }
       if (status != 200) {
         if (status == 429)
           _rateLimit(
@@ -872,14 +1012,20 @@ class XmlyClient {
       diagnostic.succeeded();
       Map<String, dynamic> payload;
       try {
-        final decoded = jsonDecode(
-          utf8.decode(responseBytes, allowMalformed: false),
-        );
+        final text = utf8.decode(responseBytes, allowMalformed: false);
+        // Signed manuscript CDN bodies are hex text, not API JSON envelopes.
+        // Keep them on the same bounded, cancellable, diagnosed retry path.
+        if (_manuscriptCdnEndpoint(method, origin, path)) {
+          return {'content': text};
+        }
+        final decoded = jsonDecode(text);
         if (decoded is! Map<String, dynamic>) throw const FormatException();
         payload = decoded;
       } catch (error, stack) {
         await diagnostic.fail(error, stack);
-        final failure = XmlyException('invalid_json', '接口返回无效 JSON');
+        final failure = _manuscriptCdnEndpoint(method, origin, path)
+            ? XmlyException('protocol', '文稿正文编码无效')
+            : XmlyException('invalid_json', '接口返回无效 JSON');
         AppLog.instance.linkError(failure, error);
         throw failure;
       }
@@ -1805,37 +1951,89 @@ class XmlyClient {
     });
   }
 
-  /// Official sound manuscript only, never the track's promotional introduction.
-  /// Public web reads must not carry this client's mobile account credentials.
-  Future<String?> fetchManuscript(String trackId) async {
+  /// Prefer timed AI text for playback highlighting, otherwise publisher text.
+  /// All manuscript metadata and CDN reads are isolated from account cookies.
+  Future<Manuscript?> fetchManuscript(String trackId) async {
     AppLog.instance.trace(
       "lib/api/xmly_client.dart::XmlyClient.fetchManuscript",
     );
 
     final number = xmlyIdentifier(trackId);
-    final response = await request(
+    final metadata = await request(
       'GET',
-      searchOrigin,
-      '/revision/track/simple',
+      mobile,
+      '/mobile-playpage/playpage/tabs/v2/$number/ts-${DateTime.now().millisecondsSinceEpoch}',
       account: false,
-      query: {'trackId': number},
+      query: {
+        'device': 'android',
+        'showDocTabs': 1,
+        'isDefault': 0,
+        'showKnowLedgeTab': 0,
+      },
     );
-    final data = response['data'];
-    final info = data is Map ? data['trackInfo'] : null;
-    if (info is! Map) {
-      throw const XmlyException('protocol', '文稿响应格式无效');
+    final details = metadata['data'];
+    final playpage = details is Map ? details['playpage'] : null;
+    final tabs = details is Map ? details['tabList'] : null;
+    final mobileTrack = playpage is Map ? playpage['trackInfo'] : null;
+    if (playpage is! Map || tabs is! List || mobileTrack is! Map) {
+      throw const XmlyException('protocol', '文稿元数据格式无效');
     }
-    final track = xmlyMap(info);
-    if (track.containsKey('trackId') || track.containsKey('id')) {
-      _matchingId(track, number);
+    _matchingId(xmlyMap(mobileTrack), number);
+    var originalTab = false;
+    for (final tab in tabs) {
+      if (tab is! Map || tab['id'] is! int || tab['tab'] is! String) {
+        throw const XmlyException('protocol', '文稿标签格式无效');
+      }
+      if (tab['id'] == 2 && tab['tab'] == '文稿') originalTab = true;
     }
-    final lyric = track['lyric'], draft = track['draft'];
-    if ((lyric != null && lyric is! String) ||
-        (draft != null && draft is! String)) {
-      throw const XmlyException('protocol', '文稿内容格式无效');
+    final isDraft = mobileTrack['isDraft'];
+    if (isDraft != null && isDraft is! bool) {
+      throw const XmlyException('protocol', '原文稿标记格式无效');
     }
-    if (lyric is String && lyric.trim().isNotEmpty) return lyric;
-    return draft is String && draft.trim().isNotEmpty ? draft : null;
+
+    final doc = playpage['docInfo'];
+    if (doc != null && (doc is! Map || doc['docType'] is! int)) {
+      throw const XmlyException('protocol', 'AI 文稿元数据格式无效');
+    }
+    if (doc is Map && doc['docType'] == 5) {
+      final encryptedUrl = doc['docUrl'];
+      if (encryptedUrl is! String || encryptedUrl.isEmpty) {
+        throw const XmlyException('protocol', 'AI 文稿地址格式无效');
+      }
+      final uri = _manuscriptUri(XmlyCrypto.manuscriptUrl(encryptedUrl));
+      final body = await _manuscriptBody(uri);
+      final encryptedText = body['content'];
+      if (encryptedText is! String) {
+        throw const XmlyException('protocol', 'AI 文稿正文格式无效');
+      }
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(XmlyCrypto.manuscriptText(encryptedText));
+      } on FormatException catch (error) {
+        final failure = XmlyException('protocol', 'AI 文稿正文不是有效 JSON');
+        AppLog.instance.linkError(failure, error);
+        throw failure;
+      }
+      final timed = Manuscript.fromTimedJson(decoded);
+      if (timed != null) return timed;
+    }
+    // This endpoint also serves promotional intros. Only an explicit original
+    // manuscript tab AND isDraft opt in; never use arbitrary track intros.
+    if (originalTab && isDraft == true) {
+      final original = await request(
+        'GET',
+        mobile,
+        '/mobile-track/richIntro',
+        account: false,
+        query: {'trackId': number},
+      );
+      final content = original['richIntro'];
+      if (content is! String) {
+        throw const XmlyException('protocol', '原文稿内容格式无效');
+      }
+      if (content.trim().isNotEmpty) return Manuscript(content: content);
+    }
+    return null;
   }
 
   Future<Track> track(String trackId, {bool force = false}) async {

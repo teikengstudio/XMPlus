@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:encrypt/encrypt.dart' as aes;
+import 'package:pointycastle/export.dart' as pc;
 
 import '../models/xmly_models.dart';
 import "../services/app_log.dart";
@@ -66,6 +67,58 @@ class XmlyCrypto {
       );
     } catch (_) {
       throw const XmlyException('invalid_encoding', '喜马拉雅播放协议解码失败，可能需要更新客户端协议');
+    }
+  }
+
+  /// Android playpage docUrl: supplied AES-128-ECB/PKCS7 protocol key.
+  static String manuscriptUrl(String value) {
+    AppLog.instance.trace('lib/api/xmly_crypto.dart::XmlyCrypto.manuscriptUrl');
+    try {
+      return decrypt(value, _hex('5776f21b9e9911388aacfe448068f16a'));
+    } on XmlyException catch (error) {
+      final failure = XmlyException('protocol', 'AI 文稿地址解码失败');
+      AppLog.instance.linkError(failure, error);
+      throw failure;
+    }
+  }
+
+  /// Manuscript CDN: hex-encoded DES-ECB with PKCS5 (8-byte PKCS7) padding.
+  static String manuscriptText(String value) {
+    AppLog.instance.trace(
+      'lib/api/xmly_crypto.dart::XmlyCrypto.manuscriptText',
+    );
+    try {
+      final text = value.trim();
+      if (text.isEmpty ||
+          text.length > 4 * 1024 * 1024 ||
+          text.length % 16 != 0 ||
+          !RegExp(r'^[0-9a-fA-F]+$').hasMatch(text)) {
+        throw const FormatException();
+      }
+      final key = ascii.encode('xmly&asr');
+      // PointyCastle exposes DES through DESede with identical key components.
+      final cipher =
+          pc.PaddedBlockCipherImpl(
+            pc.PKCS7Padding(),
+            pc.ECBBlockCipher(pc.DESedeEngine()),
+          )..init(
+            false,
+            pc.PaddedBlockCipherParameters<
+              pc.KeyParameter,
+              pc.CipherParameters
+            >(
+              pc.KeyParameter(Uint8List.fromList([...key, ...key, ...key])),
+              null,
+            ),
+          );
+      return utf8.decode(
+        cipher.process(Uint8List.fromList(_hex(text))),
+        allowMalformed: false,
+      );
+    } catch (error) {
+      final failure = XmlyException('protocol', 'AI 文稿正文解码失败');
+      AppLog.instance.linkError(failure, error);
+      throw failure;
     }
   }
 
